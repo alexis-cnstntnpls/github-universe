@@ -43,7 +43,9 @@ fn bg_stars(dir: vec3<f32>, scale: f32, population: f32, size_px: f32, tw_amt: f
     let h2 = gu_hash33(cell);
     if (h2.x < population) {
         let center = normalize(cell + 0.5 + (h2.yzx - 0.5) * 0.52);
-        let d = acos(clamp(dot(dir, center), -1.0, 1.0));
+        // For subpixel stellar angles the chord length is equivalent to the
+        // angle, without the expensive and poorly conditioned acos near 1.
+        let d = length(dir - center);
         let cell_ang = 1.0 / scale;
         let sz = min(size_px / max(G.proj_scale, 1.0), cell_ang * 0.34);
         let m = 1.0 - smoothstep(sz * 0.28, sz, d);
@@ -77,8 +79,13 @@ fn meteors_pass(ray: vec3<f32>) -> vec3<f32> {
         let near = normalize(mix(m.head.xyz, m.tail.xyz, t));
         let d = length(ray - near);
         let w = max(m.tail.w, 0.85 * pixel);
-        let profile = exp(-d * d / (w * w)) * pow(1.0 - t, 1.25);
-        let head_glow = exp(-length(ray - m.head.xyz) * length(ray - m.head.xyz) / (w * w * 4.5)) * 0.65;
+        let head_delta = ray - m.head.xyz;
+        let head_d2 = dot(head_delta, head_delta);
+        let w2 = w * w;
+        // Skip exponentials where both contributions are imperceptible.
+        if (d * d > 16.0 * w2 && head_d2 > 72.0 * w2) { continue; }
+        let profile = exp(-d * d / w2) * pow(1.0 - t, 1.25);
+        let head_glow = exp(-head_d2 / (w2 * 4.5)) * 0.65;
         let intensity = m.head.w * clamp(w / pixel, 0.22, 1.0);
         let tint = mix(vec3<f32>(0.95, 0.97, 1.0), vec3<f32>(0.55, 0.78, 1.0), t);
         col += tint * (profile + head_glow) * intensity;
@@ -162,6 +169,9 @@ fn black_hole(cam: vec3<f32>, out_ray: ptr<function, vec3<f32>>) -> BHOut {
     let p_close = cam + dir * t_close;
     let b = length(p_close);
     let d = b / BH_RS;
+    // Outside the lens/disc support every contribution is negligible.
+    // Most background pixels never need the expensive plasma/ring math.
+    if (d >= 16.0) { return res; }
     let b_sh = 2.598;
 
     res.captured = d < b_sh * 0.99;
@@ -170,7 +180,7 @@ fn black_hole(cam: vec3<f32>, out_ray: ptr<function, vec3<f32>>) -> BHOut {
 
     // Lentille gravitationnelle lisse (atténue les étoiles dans la zone de cisaillement
     // extrême pour éviter les artefacts de grille en pointillés)
-    let dev = clamp(1.75 * BH_RS / max(b, 1.8 * BH_RS), 0.0, 1.65) * 0.58;
+    let dev = clamp(1.75 * BH_RS / max(b, 1.8 * BH_RS), 0.0, 1.65) * 0.58 * (1.0 - smoothstep(12.0, 16.0, d));
     if (b > 1.0 && d < 16.0) {
         let radial = normalize(p_close);
         *out_ray = normalize(dir - radial * dev);
@@ -249,9 +259,9 @@ fn fs(@builtin(position) frag: vec4<f32>) -> FragOut {
     let cam = G.cam_pos.xyz;
 
     var ray = dir0;
-    let bh = black_hole(cam, &ray);
-
     let bh_hidden = G.focus.w > 0.5 && length(G.focus_geo.xyz) > G.focus_geo.w * 0.9;
+    var bh = BHOut(vec3<f32>(0.0), 1.0, 1.0, false);
+    if (!bh_hidden) { bh = black_hole(cam, &ray); }
     let sample_ray = select(ray, dir0, bh_hidden);
 
     // Voie lactée subtile avec bandes de poussière sombres & nébuleuses
@@ -287,8 +297,8 @@ fn fs(@builtin(position) frag: vec4<f32>) -> FragOut {
         }
     }
 
-    let dith = gu_hash13(vec3<f32>(frag.xy, 7.77)) - 0.5;
-    col += vec3<f32>(dith) * (0.6 / 255.0);
+    // Dither only in the final LDR composite. Linear HDR noise becomes
+    // conspicuous grain when tone mapped and gamma encoded.
 
     var out: FragOut;
     out.color = vec4<f32>(col, 1.0);

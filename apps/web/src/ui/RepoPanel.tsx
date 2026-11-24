@@ -36,10 +36,13 @@ export default function RepoPanel({ repoId, onClose }: Props) {
   useEffect(() => {
     setRepo(null);
     setMissing(false);
+    let active = true;
     void api.repo(repoId).then((r) => {
+      if (!active) return;
       if (r) setRepo(r);
       else setMissing(true);
     });
+    return () => { active = false; };
   }, [repoId]);
 
   return (
