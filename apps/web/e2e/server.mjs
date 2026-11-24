@@ -32,6 +32,11 @@ const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
+      // journal NDJSON append : chaque post (stats/labels par étape) est
+      // conservé — le fichier final ne garde que le post le plus riche.
+      try {
+        fs.appendFileSync(OUT + '.ndjson', body.replace(/\n/g, ' ') + '\n');
+      } catch {}
       // garde le body le plus riche (le post final contient stats+pixels)
       try {
         const prev = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf8') : '';

@@ -18,6 +18,7 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
+    focus: vec4<f32>,    // xyz = centre monde de la galaxie isolée, w = rayon (0 = off)
 };
 
 struct TileU {
@@ -67,12 +68,26 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         return out;
     }
     let w = clip.w;
+    var focus_fade = 1.0;
+    if (G.focus.w > 0.0) {
+        // vue galaxie isolée : les agrégats du reste de l'univers disparaissent
+        let world_abs = G.cam_pos.xyz + world;
+        let fr = G.focus.w;
+        focus_fade = 1.0 - smoothstep(fr, fr * 1.08, length(world_abs - G.focus.xyz));
+        if (focus_fade <= 0.02) {
+            out.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
+            out.uv = c;
+            out.color = vec4<f32>(0.0);
+            out.misc = vec4<f32>(0.0);
+            return out;
+        }
+    }
     let size_px = clamp(size_world * G.proj_scale / w, 1.0, 2048.0);
     let ndc_off = c * (size_px / G.resolution) * 2.0;
     out.clip = vec4<f32>(clip.xy + ndc_off * w, clip.zw);
     out.uv = c;
     out.color = gu_unpack_rgba(a.color);
-    out.misc = vec4<f32>(a.activity, a.count_log, T.params.x, 0.0);
+    out.misc = vec4<f32>(a.activity, a.count_log, T.params.x, focus_fade);
     return out;
 }
 
@@ -93,6 +108,6 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let lum = (0.055 + in.misc.y * 0.045) * (0.5 + 0.6 * in.misc.x) * breathe;
     // fondu LOD : quand les enfants apparaissent, l'agrégat s'estompe
     let fade = mix(1.0, 0.0, smoothstep(0.35, 0.95, in.misc.z));
-    let a = profile * lum * fade * in.color.a;
+    let a = profile * lum * fade * in.misc.w * in.color.a;
         return vec4<f32>(min(in.color.rgb * a, vec3<f32>(32.0)), 1.0); // clamp anti-overflow f16
 }

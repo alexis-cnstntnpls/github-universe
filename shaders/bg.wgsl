@@ -27,6 +27,7 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
+    focus: vec4<f32>,    // xyz = centre monde de la galaxie isolée, w = rayon (0 = off)
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -255,9 +256,16 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // météores (couloirs CPU-updatés, visibles et fréquents)
     col += meteors_pass(dir0);
 
-    // trou noir : masque (ombre) puis anneau + plasma par-dessus
-    col *= bh.w;
-    col += bh.rgb;
+    // trou noir : masque (ombre) puis anneau + plasma par-dessus.
+    // VUE GALAXIE ISOLÉE : le trou noir est le point d'intérêt de la vue
+    // globale (centre de l'univers) — dans une galaxie isolée il disparaît,
+    // sauf si la communauté visitée englobe justement le centre du monde.
+    var bhe = bh;
+    if (G.focus.w > 0.0 && length(G.focus.xyz) > G.focus.w * 0.9) {
+        bhe = vec4<f32>(vec3<f32>(0.0), 1.0);
+    }
+    col *= bhe.w;
+    col += bhe.rgb;
 
     // NB : PAS d'exposition ici — le composite de post.wgsl applique
     // l'exposition UNE SEULE FOIS sur toute la scène HDR (l'ancienne

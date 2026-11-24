@@ -26,6 +26,7 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
+    focus: vec4<f32>,    // xyz = centre monde de la galaxie isolée, w = rayon (0 = off)
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -96,6 +97,18 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         opacity = mix(1.0, 0.35, f);
         if (rpx > 2048.0) {
             opacity *= 1.0 - smoothstep(2048.0, 4096.0, rpx);
+        }
+    }
+
+    // VUE GALAXIE ISOLÉE : les autres galaxies disparaissent entièrement
+    // (l'utilisateur observe UNE communauté) ; le voile de la galaxie
+    // visitée s'atténue — les étoiles surdimensionnées dominent.
+    if (G.focus.w > 0.0) {
+        let dc = length(center - G.focus.xyz);
+        if (dc > G.focus.w * 0.8) {
+            opacity = 0.0;
+        } else {
+            opacity *= 0.5;
         }
     }
 

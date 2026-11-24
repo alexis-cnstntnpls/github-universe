@@ -9,11 +9,13 @@ interface Props {
   deviceLost: string | null;
   error: string | null;
   onCloseRepo: () => void;
+  /** Clic sur une galaxie de la liste : ouvre sa vue isolée + sa fiche. */
+  onGalaxyPick: (id: number) => void;
 }
 
 const QUALITY_NAMES = ['Basse', 'Moyenne', 'Haute', 'Ultra'];
 
-export default function Hud({ stats, meta, deviceLost, error }: Props) {
+export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Props) {
   const [q, setQ] = useState('');
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   const [searching, setSearching] = useState(false);
@@ -134,7 +136,13 @@ export default function Hud({ stats, meta, deviceLost, error }: Props) {
               <button
                 key={g.id}
                 className="galaxy"
-                onClick={() => gu.flyToPos(g.centroid[0], g.centroid[1], g.centroid[2], g.radius * 2.2)}
+                onClick={() => {
+                  // MÊME comportement qu'un clic 3D sur la galaxie : vol
+                  // cinématique + VUE ISOLÉE (le reste de l'univers disparaît,
+                  // étoiles agrandies, noms affichés) + fiche galaxie.
+                  gu.flyToGalaxy(g.centroid[0], g.centroid[1], g.centroid[2], g.radius);
+                  onGalaxyPick(g.id);
+                }}
               >
                 <span
                   className="dot"

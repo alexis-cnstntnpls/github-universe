@@ -473,6 +473,19 @@ export default function App() {
         // 7. une seconde plus tard : les orbites sont animées (les planètes bougent)
         await runFrames(60);
         await snap('07-planets-later');
+        // 8. VUE GALAXIE ISOLÉE (clic utilisateur sur une galaxie) :
+        //    Le reste de l'univers disparaît, les étoiles de la galaxie
+        //    sont agrandies/mises en surbrillance et TOUS leurs noms
+        //    s'affichent.
+        //    La cible est la galaxie la plus peuplée (g0, ≠ g1 du système
+        //    précédent) : la désélection du système hors focus est validée.
+        app.flyToGalaxy(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius);
+        await runFrames(260);
+        await snap('08-galaxy-isolated');
+        // 9. retour à la vue globale : l'univers complet revient (focus cleared)
+        app.flyToPos(0, 0, 0, 1.6e6);
+        await runFrames(150);
+        await snap('09-back-to-universe');
         await post({ step: 'shots-done' });
         document.title = 'SHOTS DONE';
       } catch (e) {
@@ -726,7 +739,7 @@ export default function App() {
   return (
     <div className="explore">
       <canvas id="scene" ref={canvasRef} />
-      <Labels labels={labels} />
+      <Labels labels={labels} galaxyFocus={selectedGalaxy !== null} />
       <Hud
         stats={engineStats}
         meta={meta}
@@ -735,6 +748,10 @@ export default function App() {
         onCloseRepo={() => {
           setSelectedRepo(null);
           gu.select(null);
+        }}
+        onGalaxyPick={(id) => {
+          setSelectedRepo(null);
+          setSelectedGalaxy(id);
         }}
       />
       {hover.hit && (

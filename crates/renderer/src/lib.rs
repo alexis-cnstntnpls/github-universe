@@ -88,7 +88,11 @@ pub struct GlobalsUniform {
     pub filter_count: u32,   // nombre de langages filtrés (0 = tous)
     pub min_stars_log: f32,  // seuil de popularité (log10(stars+1)*100)
     pub _pad2: [f32; 3],     // aligne le struct sur 208 o (align 16 côté WGSL)
+    // Vue galaxie isolée : xyz = centre monde de la galaxie visitée,
+    // w = rayon de la sphère (0 = mode inactif, univers complet visible).
+    pub focus: [f32; 4],
 }
+const _: () = assert!(std::mem::size_of::<GlobalsUniform>() == 224);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
