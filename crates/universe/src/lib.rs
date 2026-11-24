@@ -587,7 +587,6 @@ pub fn layout_graph(
     // tie-break déterministe sur l'étiquette d'origine
     comms.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
     // fusionne les micro-communautés (< 0.2% ou < 3 repos) dans la plus grosse
-    let big = comms[0].1.len();
     let mut merged: Vec<(CommunityId, Vec<usize>)> = Vec::new();
     for (_lid, members) in comms {
         if members.len() >= 3 && (members.len() as f64) >= (n as f64) * 0.002 {
@@ -599,7 +598,51 @@ pub fn layout_graph(
             merged.push((0, members));
         }
     }
-    let _ = big;
+
+    // 2e passe (retour réel : 35 galaxies de 6-14 repos sur 66 = bouillie
+    // visuelle) : une galaxie doit être un ÉCOSYSTÈME LISIBLE. Les fragments
+    // sous le plancher sont fusionnés dans la communauté la plus SIMILAIRE —
+    // cosinus du centroïde de features, pas simplement la plus grosse — pour
+    // que leurs étoiles forment un amas sémantique au sein de la galaxie
+    // hôte (hiérarchie domaines → sous-communautés, audit §3.2).
+    let floor = ((n as f64) * 0.01).ceil().max(30.0) as usize;
+    if merged.len() > 1 && merged.iter()
+            .filter(|(_, m)| m.len() >= floor).count() >= 1 {
+        let mut stable: Vec<(u32, Vec<usize>)> = Vec::new(); // (label d'origine, membres)
+        let mut fragments: Vec<(usize, u32, Vec<usize>)> = Vec::new(); // (docs min, label d'origine, membres)
+        for (cid, members) in merged {
+            if members.len() >= floor {
+                stable.push((cid, members));
+            } else {
+                fragments.push((members[0], cid, members));
+            }
+        }
+        // centroïdes des cibles stables, maintenus incrémentalement
+        let mut cents: Vec<SparseVec> = stable
+            .iter()
+            .map(|(_, m)| community_centroid(vectors, m))
+            .collect();
+        fragments.sort_by(|a, b| b.2.len().cmp(&a.2.len()).then(a.0.cmp(&b.0)));
+        for (_, _, members) in fragments {
+            let fc = community_centroid(vectors, &members);
+            let mut best = 0usize;
+            let mut best_sim = f32::NEG_INFINITY;
+            for (ti, c) in cents.iter().enumerate() {
+                let s = cosine(&fc, c);
+                if s > best_sim {
+                    best_sim = s;
+                    best = ti;
+                }
+            }
+            stable[best].1.extend(members);
+            cents[best] = community_centroid(vectors, &stable[best].1);
+        }
+        merged = stable
+            .into_iter()
+            .enumerate()
+            .map(|(new_id, (_, members))| (new_id as CommunityId, members))
+            .collect();
+    }
 
     // 3. galaxies sur sphère de Fibonacci
     let g = merged.len();
@@ -976,6 +1019,21 @@ fn domain_of(repos: &[RepoFeatures], members: &[usize]) -> Option<(&'static str,
         }
     }
     best
+}
+
+/// Centroïde de features d'une communauté (moyenne des vecteurs membres).
+fn community_centroid(vectors: &[SparseVec], members: &[usize]) -> SparseVec {
+    let mut c: SparseVec = HashMap::new();
+    for &i in members {
+        for (k, v) in vectors[i].iter() {
+            *c.entry(*k).or_insert(0.0) += v;
+        }
+    }
+    let m = members.len().max(1) as f32;
+    for v in c.values_mut() {
+        *v /= m;
+    }
+    c
 }
 
 /// Met en majusculeinitiale un label (labelisation lisible même sans domaine).
