@@ -382,6 +382,12 @@ impl UniverseApp {
         self.inner.borrow_mut().fly_to_galaxy([x, y, z], radius);
     }
 
+    /// Action explicite « Visiter le projet phare » depuis la fiche galaxie.
+    #[wasm_bindgen(js_name = visitGalaxyFlagship)]
+    pub fn visit_galaxy_flagship(&mut self, x: f64, y: f64, z: f64, radius: f64) {
+        self.inner.borrow_mut().visit_galaxy_flagship([x, y, z], radius);
+    }
+
     #[wasm_bindgen(js_name = select)]
     pub fn select(&mut self, id: Option<u64>) {
         self.inner.borrow_mut().select(id);

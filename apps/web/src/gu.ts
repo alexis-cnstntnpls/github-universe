@@ -153,6 +153,9 @@ export class GuBridge {
   flyToGalaxy(x: number, y: number, z: number, radius: number): void {
     this.app?.flyToGalaxy(x, y, z, radius);
   }
+  visitGalaxyFlagship(x: number, y: number, z: number, radius: number): void {
+    this.app?.visitGalaxyFlagship(x, y, z, radius);
+  }
   select(id: bigint | null): void {
     this.app?.select(id ?? null);
   }

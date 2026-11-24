@@ -5,6 +5,7 @@ import type { GlobalStats, GpuInfo, LabelHit, PickHit, Stats, UniverseMeta } fro
 import Home from './ui/Home';
 import Hud from './ui/Hud';
 import RepoPanel from './ui/RepoPanel';
+import GalaxyPanel from './ui/GalaxyPanel';
 import Labels from './ui/Labels';
 
 type Phase = 'checking' | 'no-webgpu' | 'home' | 'explore';
@@ -20,6 +21,7 @@ export default function App() {
   const [picked, setPicked] = useState<PickHit | null>(null);
   const [hover, setHover] = useState<{ hit: PickHit | null; x: number; y: number }>({ hit: null, x: 0, y: 0 });
   const [selectedRepo, setSelectedRepo] = useState<string | number | null>(null);
+  const [selectedGalaxy, setSelectedGalaxy] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [deviceLost, setDeviceLost] = useState<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -530,11 +532,13 @@ export default function App() {
         const y = (e.clientY - r.top) * dpr();
         const hit = gu.pick(x, y);
         if (hit && (hit as PickHit).kind === 1) {
-          // galaxie : vol cinématique + sélection auto de son étoile amiral
-          // (le mini-système solaire du repo phare apparaît à l'arrivée)
+          // galaxie : vol cinématique SEULEMENT + fiche galaxie.
+          // Fini le chainage automatique vers le projet phare : l'utilisateur
+          // observe, puis décide (bouton explicite dans la fiche).
           const g = hit as PickHit;
           gu.flyToGalaxy(g.pos[0], g.pos[1], g.pos[2], g.radius);
           setSelectedRepo(null);
+          setSelectedGalaxy(g.id as number);
         } else if (hit) {
           // étoile (repo) : ouvre SON système solaire — vol cinématique,
           // planètes = relations réelles, fiche du repo sur le côté
@@ -646,6 +650,17 @@ export default function App() {
           {hover.hit.name || `repository #${String(hover.hit.id)}`}
           {hover.hit.kind === 1 && <span className="tip-sub"> · cliquer pour voyager</span>}
         </div>
+      )}
+      {selectedGalaxy !== null && (
+        <GalaxyPanel
+          galaxyId={selectedGalaxy}
+          onOpenRepo={(id) => {
+            setSelectedGalaxy(null);
+            setSelectedRepo(id);
+            gu.flyToRepo(BigInt(id));
+          }}
+          onClose={() => setSelectedGalaxy(null)}
+        />
       )}
       {selectedRepo !== null && <RepoPanel repoId={selectedRepo} onClose={() => setSelectedRepo(null)} />}
     </div>
