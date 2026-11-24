@@ -19,10 +19,36 @@ Les chiffres ci-dessous sont des mesures exécutées, pas des objectifs.
 | `spatial/octree_pick` (rayon dans 100k points) | **6.0 µs** |
 | `spatial/nodecode_child_parent` | 0.68 ns |
 | `spatial/frustum_from_view_proj` | 25.8 ns |
-| `universe/tfidf_build` (10 000 textes, vocab 4096) | **34 ms** |
-| `universe/cosine` (10 000 paires) | 173 µs → **~17 ns/paire** |
-| `universe/knn_graph` (1 000 vecteurs, k=8) | **15.8 ms** |
-| `universe_layout/layout_universe` (2 000 repos, pipeline complet) | **514 ms** |
+| `universe/tfidf_build` (10 000 textes synth. réalistes, vocab 4096) | **77.5 ms** |
+| `universe/cosine` (10 000 paires) | 27.3 ms → **~2.7 µs/paire** (coût par paire, référence) |
+| `universe/index_build` (index inversé `SparseIndex`, 10k vecteurs ~40 nnz) | **7.8 ms** |
+| `universe_knn/knn_graph_1k_k8` (kNN exact via index inversé) | **5.3 ms** |
+| `universe_knn/knn_graph_10k_k8` | **378 ms** |
+| `universe_knn/knn_graph_100k_k8` | **46 s** (parallèle rayon, subdivisible) |
+| `universe_layout/feature_space_10k` (TF-IDF + one-hot + index) | **105 ms** |
+| `universe_layout/layout_universe` (2 000 repos, pipeline complet) | **108 ms** (514 ms avant l'index) |
+
+### kNN : index inversé vs balayage quadratique
+
+`knn_graph` comparait chaque vecteur à TOUS les autres : `O(n²)` cosinus, chacun
+allouant et triant (~2.7 µs/paire mesuré ci-dessus). Extrapolation HONNÊTE de
+l'ancien coût (mesure de référence × nombre de paires — pas une mesure du
+balayage complet) versus la mesure réelle du nouvel index inversé
+(`crates/universe/src/index.rs`) :
+
+| Corpus | Paires | Balayage quadratique (extrapolé) | Mesuré (index) |
+|---|---|---|---|
+| 1 000 | 10⁶ | ~2.7 s | **5.3 ms** |
+| 10 000 | 10⁸ | ~4.5 min | **378 ms** |
+| 100 000 | 10¹⁰ | ~7.5 h | **46 s** |
+
+L'index accumule les produits scalaires via les posting lists (`O(NNZ)` par
+requête : un document ne compare que les candidats partageant un token).
+Résultats **exacts** (aucun pruning — tests de non-régression contre l'oracle
+brute-force), **déterministes** bit-à-bit (tokens triés, postings en ordre de
+document), **parallèles** (rayon par lots de documents). Le pipeline
+`run_layout` calcule désormais le TF-IDF et le graphe kNN UNE SEULE FOIS,
+partagés entre communautés et relations de similarité.
 
 Interprétation : le picking et le culling sont en microsecondes même à 100k points →
 60 FPS soutenables côté CPU. Le layout complet est un traitement **batch serveur**

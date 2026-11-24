@@ -7,8 +7,8 @@ use crate::rest::{GitHubClient, SearchHitRaw};
 use crate::{activity_score, growth_score};
 use anyhow::{Context, Result};
 use gu_data_model::{language_color, StarFlags};
-use gu_spatial::{NodeCode, Octree, OctreeNode};
-use gu_universe::{knn_graph, layout_universe, RepoFeatures, Tfidf};
+use gu_spatial::{Octree, OctreeNode};
+use gu_universe::{build_feature_space, layout_graph, RepoFeatures};
 use sqlx::{PgPool, QueryBuilder, Row};
 use std::collections::HashMap;
 
@@ -251,44 +251,235 @@ pub async fn run_score(pool: &PgPool) -> Result<u64> {
     Ok(res.rows_affected())
 }
 
-/// Enrichit les `top` repos les plus étoilés via l'API search (1 appel / 100 repos).
-/// `readme_top` : nombre de repos (parmi les plus populaires) dont on récupère
-/// aussi le README (1 appel core chacun — coûteux en rate limit).
-pub async fn run_enrich(pool: &PgPool, top: usize, readme_top: usize, token: Option<String>) -> Result<usize> {
+/// Enrichissement PROGRESSIF ET DIVERSIFIÉ via l'API search GitHub.
+///
+/// L'ancienne version ne ciblait que les repos les plus étoilés (biais
+/// signalé par l'audit) : le layout ne voyait que la tête de la popularité.
+/// Cette version visite des strates de stars (1-49 → 20k+), entrelace tri
+/// « popularité » et tri « activité récente », et décline par langages
+/// dominants OBSERVÉS dans la base — visant différentes communautés,
+/// tailles, langages et niveaux d'activité. Chaque run est borné par des
+/// budgets explicites (appels search, appels core README) : reproductible,
+/// annulable, reprenable — réexécuter la commande poursuit la couverture.
+pub struct EnrichOptions {
+    /// Nouveaux repos à enrichir ce run (0 = sans limite, jusqu'aux budgets).
+    pub target: usize,
+    /// Budget maximal d'appels API search ce run (1 appel = ≤ 100 repos).
+    pub max_search_calls: usize,
+    /// Budget maximal d'appels API core pour les README ce run.
+    pub readme_budget: usize,
+    /// Ne cibler que les repos poussés ces N derniers jours (0 : pas de filtre).
+    pub updated_within_days: u32,
+}
+
+/// Rapport d'un run d'enrichissement — affiché, testable, sans invention.
+#[derive(Debug, Default, PartialEq)]
+pub struct EnrichReport {
+    /// repos retournés par l'API et persistés
+    pub queried: usize,
+    /// repos enrichis pour la première fois
+    pub new_repos: usize,
+    /// repos déjà enrichis rencontrés (métadonnées rafraîchies)
+    pub already_enriched: usize,
+    pub search_calls: usize,
+    pub readme_fetched: usize,
+    pub errors: usize,
+    /// nouveaux repos par étiquette de strate (déterministe)
+    pub by_bucket: Vec<(String, usize)>,
+}
+
+/// Une requête de la file d'enrichissement.
+pub struct QuerySlot {
+    /// étiquette de strate (rapport)
+    pub label: String,
+    /// query GitHub search (encodée)
+    pub query: String,
+    /// tri ("stars" ou "updated")
+    pub sort: &'static str,
+}
+
+/// Strates de stars couvrant l'ENTIÈRE la population (du 1★ au 20k+★) :
+/// la diversité de tailles prime sur le simple head populaire.
+const STAR_BUCKETS: &[(&str, &str)] = &[
+    ("stars:1..49", "1-49"),
+    ("stars:50..199", "50-199"),
+    ("stars:200..999", "200-999"),
+    ("stars:1000..4999", "1k-5k"),
+    ("stars:5000..19999", "5k-20k"),
+    ("stars:%3E%3D20000", "20k+"),
+];
+
+/// Encode un token de qualifier search (`C++` → `C%2B%2B`, `Objective C` →
+/// `Objective+C`) : l'API URL-dupe le `+` en espace et casse les langages
+/// à caractères spéciaux.
+fn encode_qualifier_token(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '+' => out.push_str("%2B"),
+            '#' => out.push_str("%23"),
+            ' ' => out.push('+'),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// File de requêtes : d'abord chaque strate en tri popularité PUIS en tri
+/// activité récente (toutes les tailles sont visitées dès les premiers
+/// appels), ensuite la déclinaison par langages dominants. Ordre fixe,
+/// donc reproductible et reprenable.
+fn build_search_queue(langs: &[String], updated_days: u32) -> Vec<QuerySlot> {
+    let mut out: Vec<QuerySlot> = Vec::new();
+    for (bucket, label) in STAR_BUCKETS {
+        out.push(QuerySlot { label: (*label).into(), query: (*bucket).into(), sort: "stars" });
+    }
+    let pushed = (updated_days > 0).then(|| {
+        let d = (chrono::Utc::now() - chrono::Duration::days(updated_days as i64)).date_naive();
+        format!("pushed:%3E{d}")
+    });
+    for (bucket, label) in STAR_BUCKETS {
+        let q = match &pushed {
+            Some(p) => format!("{bucket}+{p}"),
+            None => (*bucket).into(),
+        };
+        out.push(QuerySlot { label: format!("{label}/récent"), query: q, sort: "updated" });
+    }
+    for l in langs {
+        let enc = encode_qualifier_token(&l.to_lowercase());
+        for (bucket, label) in STAR_BUCKETS {
+            out.push(QuerySlot {
+                label: format!("{label}/{l}"),
+                query: format!("{bucket}+language:{enc}"),
+                sort: "stars",
+            });
+        }
+    }
+    out
+}
+
+pub async fn run_enrich(pool: &PgPool, opts: &EnrichOptions, token: Option<String>) -> Result<EnrichReport> {
     let mut client = GitHubClient::new(token)?;
-    let hits = client.search_top_by_stars(top).await?;
-    tracing::info!("{} repos trouvés via search API", hits.len());
-    let mut n = 0;
-    for (i, hit) in hits.iter().enumerate() {
-        upsert_search_hit(pool, hit).await?;
-        // snapshot des compteurs réels : base de la croissance NETTE
-        // (signée, potentiellement négative) entre deux observations
-        sqlx::query(
-            "INSERT INTO repo_snapshots (repo_id, observed_at, stars, forks, open_issues)
-             VALUES ($1, date_trunc('hour', now()), $2, $3, $4)
-             ON CONFLICT (repo_id, observed_at) DO UPDATE SET
-               stars = EXCLUDED.stars, forks = EXCLUDED.forks, open_issues = EXCLUDED.open_issues",
+    let mut report = EnrichReport::default();
+    let mut by_bucket: HashMap<String, usize> = HashMap::new();
+
+    // langages dominants OBSERVÉS : la déclinaison suit les communautés réelles
+    let langs: Vec<String> =
+        sqlx::query_scalar("SELECT language FROM repos WHERE language IS NOT NULL GROUP BY language ORDER BY COUNT(*) DESC LIMIT 10")
+            .fetch_all(pool)
+            .await?;
+    let queue = build_search_queue(&langs, opts.updated_within_days);
+    tracing::info!("enrich: {} requêtes planifiées (langues: {:?})", queue.len(), langs);
+
+    'queries: for slot in &queue {
+        if report.search_calls >= opts.max_search_calls {
+            break;
+        }
+        if opts.target > 0 && report.new_repos >= opts.target {
+            break;
+        }
+        let mut page = 1u32;
+        let mut seen = 0usize;
+        loop {
+            if report.search_calls >= opts.max_search_calls || (opts.target > 0 && report.new_repos >= opts.target) {
+                break 'queries;
+            }
+            if page > 10 {
+                break; // limite API search : 1000 résultats par requête
+            }
+            let res = match client.search_repositories(&slot.query, slot.sort, "desc", 100, page).await {
+                Ok(r) => r,
+                Err(e) => {
+                    report.errors += 1;
+                    let msg = format!("{e:#}");
+                    tracing::warn!("query {:?} échouée: {msg}", slot.query);
+                    // limite persistante : insister sur d'autres slots ne fait
+                    // qu'aggraver le cooldown de l'IP — on ABORTE le run et on
+                    // reprendra plus tard (les repos déjà persistés le restent).
+                    // Toute erreur rate-limit qui REMONTE est persistante : les
+                    // 403/429 transitoires sont retryés dans search_repositories.
+                    if msg.contains("rate limit") {
+                        tracing::warn!("abandon du run d'enrichissement : reprendre plus tard ou avec un jeton GITHUB_TOKEN");
+                        report.by_bucket = final_buckets(&mut by_bucket);
+                        run_score(pool).await?;
+                        return Ok(report);
+                    }
+                    break;
+                }
+            };
+            report.search_calls += 1;
+            if res.items.is_empty() {
+                break;
+            }
+            seen += res.items.len();
+            // déjà enrichis ? (batch : 1 requête SQL par page)
+            let ids: Vec<i64> = res.items.iter().map(|h| h.id as i64).collect();
+            let existing: std::collections::HashSet<i64> =
+                sqlx::query_scalar("SELECT id FROM repos WHERE id = ANY($1) AND enriched")
+                    .bind(&ids)
+                    .fetch_all(pool)
+                    .await?
+                    .into_iter()
+                    .collect();
+            for hit in &res.items {
+                let fresh = !existing.contains(&(hit.id as i64));
+                upsert_search_hit(pool, hit).await?;
+                // snapshot des compteurs réels : base de la croissance NETTE
+                // (signée, potentiellement négative) entre deux observations
+                sqlx::query(
+                    "INSERT INTO repo_snapshots (repo_id, observed_at, stars, forks, open_issues)
+                     VALUES ($1, date_trunc('hour', now()), $2, $3, $4)
+                     ON CONFLICT (repo_id, observed_at) DO UPDATE SET
+                       stars = EXCLUDED.stars, forks = EXCLUDED.forks, open_issues = EXCLUDED.open_issues",
+                )
+                .bind(hit.id as i64)
+                .bind(hit.stars as i32)
+                .bind(hit.forks as i32)
+                .bind(hit.open_issues as i32)
+                .execute(pool)
+                .await?;
+                report.queried += 1;
+                if fresh {
+                    report.new_repos += 1;
+                    *by_bucket.entry(slot.label.clone()).or_insert(0) += 1;
+                } else {
+                    report.already_enriched += 1;
+                }
+            }
+            if res.items.len() < 100 || seen >= res.total_count as usize {
+                break;
+            }
+            page += 1;
+        }
+    }
+
+    // README — budget core explicite : priorité aux repos SANS description
+    // (sans eux les features TF-IDF seraient vides), puis les plus populaires
+    if opts.readme_budget > 0 {
+        let rows: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT id, name_with_owner FROM repos
+             WHERE enriched AND stars > 0 AND (readme_excerpt IS NULL OR readme_excerpt = '')
+             ORDER BY (description IS NULL) DESC, stars DESC LIMIT $1",
         )
-        .bind(hit.id as i64)
-        .bind(hit.stars as i32)
-        .bind(hit.forks as i32)
-        .bind(hit.open_issues as i32)
-        .execute(pool)
+        .bind(opts.readme_budget as i64)
+        .fetch_all(pool)
         .await?;
-        n += 1;
-        if i < readme_top {
-            match client.fetch_readme_excerpt(&hit.full_name, 4000).await {
+        tracing::info!("enrich: {} README à essayer (budget {})", rows.len(), opts.readme_budget);
+        for (id, name) in rows {
+            match client.fetch_readme_excerpt(&name, 4000).await {
                 Some(excerpt) => {
                     sqlx::query("UPDATE repos SET readme_excerpt = $2 WHERE id = $1")
-                        .bind(hit.id as i64)
-                        .bind(excerpt)
+                        .bind(id)
+                        .bind(&excerpt)
                         .execute(pool)
                         .await?;
+                    report.readme_fetched += 1;
                 }
                 None => {}
             }
         }
     }
+
     // table des langages rencontrés
     let langs: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT language FROM repos WHERE language IS NOT NULL")
         .fetch_all(pool)
@@ -307,8 +498,19 @@ pub async fn run_enrich(pool: &PgPool, top: usize, readme_top: usize, token: Opt
     sqlx::query("UPDATE repos r SET language_id = l.id FROM languages l WHERE r.language = l.name AND r.language_id IS NULL")
         .execute(pool)
         .await?;
+
+    let mut buckets: Vec<(String, usize)> = by_bucket.into_iter().collect();
+    buckets.sort_by(|a, b| a.0.cmp(&b.0));
+    report.by_bucket = buckets;
     run_score(pool).await?;
-    Ok(n)
+    Ok(report)
+}
+
+/// Finalise le compte par strate depuis la map en cours (abort anticipé).
+fn final_buckets(by_bucket: &mut HashMap<String, usize>) -> Vec<(String, usize)> {
+    let mut buckets: Vec<(String, usize)> = std::mem::take(by_bucket).into_iter().collect();
+    buckets.sort_by(|a, b| a.0.cmp(&b.0));
+    buckets
 }
 
 /// Upsert direct depuis un item de l'API search (métadonnées réelles, sans appel core).
@@ -483,7 +685,13 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         });
     }
     tracing::info!("layout sur {} repos", features.len());
-    let out = layout_universe(&features);
+    // features + graphe kNN UNE SEULE FOIS : le même graphe sert aux
+    // communautés (layout) ET aux relations de similarité (persistance)
+    // — l'ancien pipeline reconstruisait le TF-IDF et recalculait le kNN
+    // quadratique une seconde fois sur les mêmes données.
+    let space = build_feature_space(&features);
+    let graph = space.index.knn_graph(8, 0.08);
+    let out = layout_graph(&features, &space, &graph);
 
     // ---- persistance ----
     let mut tx = pool.begin().await?;
@@ -563,29 +771,30 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         .execute(&mut *tx)
         .await?;
     }
-    // relations de similarité (k-NN TF-IDF, déterministe)
-    let texts: Vec<String> = features
-        .iter()
-        .map(|r| {
-            let lang = r.language.clone().unwrap_or_default().replace(' ', "_");
-            format!("{} {} {}", r.text, lang, lang)
-        })
-        .collect();
-    let (tfidf, vecs) = Tfidf::build(&texts, 4000);
-    let _ = tfidf;
-    let graph = knn_graph(&vecs, 8, 0.10);
-    let mut n_rel = 0usize;
-    for (i, neighbors) in graph.iter().enumerate() {
-        for (j, w) in neighbors {
-            let a = features[i].id.min(features[*j as usize].id) as i64;
-            let b = features[i].id.max(features[*j as usize].id) as i64;
-            if a == b { continue; }
-            sqlx::query("INSERT INTO relations (a, b, kind, weight) VALUES ($1,$2,'similar',$3) ON CONFLICT (a,b) DO UPDATE SET weight = GREATEST(relations.weight, EXCLUDED.weight)")
-                .bind(a).bind(b).bind(*w as f32)
-                .execute(&mut *tx)
-                .await?;
-            n_rel += 1;
+    // relations de similarité : LE MÊME graphe kNN que les communautés,
+    // filtré au seuil historique 0.10, dédupliqué par paire (poids max).
+    // Déterministe : tri par (a, b) avant insertion batch.
+    let rels = relation_rows(&features, &graph, 0.10);
+    let n_rel = rels.len();
+    for chunk in rels.chunks(BATCH) {
+        if chunk.is_empty() {
+            continue;
         }
+        let mut qb = QueryBuilder::new("INSERT INTO relations (a, b, kind, weight) VALUES ");
+        for (i, (a, b, w)) in chunk.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push("(");
+            qb.push_bind(*a);
+            qb.push(", ");
+            qb.push_bind(*b);
+            qb.push(", 'similar', ");
+            qb.push_bind(*w);
+            qb.push(")");
+        }
+        qb.push(" ON CONFLICT (a, b) DO UPDATE SET weight = GREATEST(relations.weight, EXCLUDED.weight)");
+        qb.build().execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(LayoutStats {
@@ -595,6 +804,38 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         nodes: nodes.len(),
         relations: n_rel,
     })
+}
+
+/// Arêtes de similarité à persister : paires non orientées (ids ordonnés)
+/// issues du graphe kNN, de poids ≥ `min_weight`, dédupliquées par paire en
+/// conservant le poids maximal (les arêtes sont symétriques avec des poids
+/// légèrement différents après troncature à k).
+pub fn relation_rows(
+    features: &[RepoFeatures],
+    graph: &[Vec<(u32, f32)>],
+    min_weight: f32,
+) -> Vec<(i64, i64, f32)> {
+    let mut best: HashMap<(i64, i64), f32> = HashMap::new();
+    for (i, nbrs) in graph.iter().enumerate() {
+        for &(j, w) in nbrs {
+            if w < min_weight || j as usize >= features.len() {
+                continue;
+            }
+            let a = features[i].id;
+            let b = features[j as usize].id;
+            if a == b {
+                continue;
+            }
+            let key = (a.min(b) as i64, a.max(b) as i64);
+            let e = best.entry(key).or_insert(w);
+            if *e < w {
+                *e = w;
+            }
+        }
+    }
+    let mut rows: Vec<((i64, i64), f32)> = best.into_iter().collect();
+    rows.sort_unstable_by_key(|(k, _)| *k);
+    rows.into_iter().map(|((a, b), w)| (a, b, w)).collect()
 }
 
 fn collect_nodes<'a>(node: &'a OctreeNode, out: &mut Vec<&'a OctreeNode>) {
@@ -655,6 +896,74 @@ pub fn flags_from_metrics(stars: u64, stars_gained_7d: i64, events_24h: u64, act
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relation_rows_deduplique_filtre_et_trie() {
+        let f = |id: u64| RepoFeatures {
+            id,
+            name: format!("r/{id}"),
+            text: "texte quelconque".into(),
+            language: None,
+            stars: 0,
+            forks: 0,
+            open_issues: 0,
+            activity: 0.0,
+            growth: 0.0,
+            events_24h: 0,
+            stars_gained_24h: 0,
+            stars_gained_7d: 0,
+        };
+        let features = vec![f(10), f(20), f(30)];
+        // 0↔1 symétrique (0.50 / 0.40 → max), 1→2 sous le seuil,
+        // 2→0 au-dessus, boucle 0→0 ignorée
+        let graph = vec![
+            vec![(1, 0.50), (0, 0.90)],
+            vec![(0, 0.40), (2, 0.05)],
+            vec![(0, 0.42)],
+        ];
+        let rows = relation_rows(&features, &graph, 0.10);
+        // paires : (10,20) poids max 0.50, (10,30) 0.42 ; (20,30) exclue
+        assert_eq!(rows.len(), 2, "rows = {rows:?}");
+        assert_eq!(rows[0], (10, 20, 0.50));
+        assert_eq!(rows[1], (10, 30, 0.42));
+        // déterminisme bit-à-bit entre deux exécutions
+        assert_eq!(rows, relation_rows(&features, &graph, 0.10));
+    }
+
+    #[test]
+    fn file_de_requetes_diversifiee_et_deterministe() {
+        let langs = vec!["Rust".to_string(), "C++".to_string(), "Objective C".to_string()];
+        let q = build_search_queue(&langs, 0);
+        // 6 strates × (populaire + récent) + 3 langages × 6 strates
+        assert_eq!(q.len(), 6 + 6 + 18);
+        // les 12 premiers appels couvrent TOUTES les strates (pop puis récent)
+        let labels: Vec<&str> = q[..6].iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["1-49", "50-199", "200-999", "1k-5k", "5k-20k", "20k+"]);
+        assert_eq!(q[6].label, "1-49/récent");
+        assert_eq!(q[6].sort, "updated");
+        assert_eq!(q[0].sort, "stars");
+        // encodage des langages à caractères spéciaux
+        assert!(q[12].query.contains("language:rust"), "{}", q[12].query);
+        assert!(q[18].query.contains("language:c%2B%2B"), "{}", q[18].query);
+        assert!(q[24].query.contains("language:objective+c"), "{}", q[24].query);
+        // filtre pushed: présent quand demandé, absent sinon
+        let with_date = build_search_queue(&[], 30);
+        assert!(with_date[6].query.contains("pushed:%3E"), "{}", with_date[6].query);
+        assert!(!q[6].query.contains("pushed:"));
+        // déterminisme
+        assert_eq!(
+            build_search_queue(&langs, 0).iter().map(|s| (&s.label, &s.query, s.sort)).collect::<Vec<_>>(),
+            q.iter().map(|s| (&s.label, &s.query, s.sort)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn encodage_qualifier() {
+        assert_eq!(encode_qualifier_token("C++"), "C%2B%2B");
+        assert_eq!(encode_qualifier_token("C#"), "C%23");
+        assert_eq!(encode_qualifier_token("Objective C"), "Objective+C");
+        assert_eq!(encode_qualifier_token("rust"), "rust");
+    }
 
     #[test]
     fn lang_id_stable() {

@@ -553,6 +553,26 @@ pub struct GlobalStats {
     /// Couverture réelle de la collecte GH Archive : indique quelles fenêtres
     /// (24 h / 7 j / 30 j) sont réellement calculables.
     pub data_coverage: DataCoverage,
+    /// Périmètres de population DIFFÉRENCIÉS : un repo observé dans GH
+    /// Archive n'est ni enrichi, ni classifié, ni positionné. Ne jamais
+    /// présenter les observés comme « indexés ».
+    pub population: Population,
+}
+
+/// Périmètres réels de la population — chaque étage du pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Population {
+    /// repos OBSERVÉS : vus dans les événements GH Archive (nom connu,
+    /// stars souvent inconnues — métadonnées minimales).
+    pub observed: u64,
+    /// repos ENRICHIS : métadonnées réelles récupérées via l'API GitHub
+    /// (description, topics, langage, stars…).
+    pub enriched: u64,
+    /// repos CLASSIFIÉS : rattachés à une communauté (galaxie).
+    pub classified: u64,
+    /// repos POSITIONNÉS : coordonnées spatiales calculées → présents
+    /// dans l'univers rendu.
+    pub positioned: u64,
 }
 
 /// Couverture RÉELLE de la collecte d'événements — jamais de chiffre

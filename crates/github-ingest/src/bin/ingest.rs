@@ -3,7 +3,7 @@
 //! ```sh
 //! gu-ingest gharchive --from 2026-11-20 --to 2026-11-24
 //! gu-ingest score
-//! gu-ingest enrich --top 300 [--readme] [--token-env GITHUB_TOKEN]
+//! gu-ingest enrich --target 1000 --max-search 30 --readme 100 [--updated-within 30]
 //! gu-ingest layout
 //! ```
 
@@ -32,13 +32,21 @@ enum Cmd {
     },
     /// Recalcule les scores d'activité/croissance depuis les événements stockés.
     Score,
-    /// Enrichit les repos les plus populaires via l'API REST GitHub.
+    /// Enrichit les métadonnées des repos via l'API REST GitHub — strates de
+    /// popularité + activité récente + langages dominants, budgets bornés.
     Enrich {
-        #[arg(long, default_value_t = 300)]
-        top: usize,
-        /// Nombre de top repos dont on récupère aussi le README (1 appel core chacun).
+        /// Nouveaux repos à enrichir ce run (0 : jusqu'aux budgets).
+        #[arg(long, default_value_t = 1000)]
+        target: usize,
+        /// Budget maximal d'appels API search ce run (1 appel ≤ 100 repos).
+        #[arg(long, default_value_t = 30)]
+        max_search: usize,
+        /// Budget d'appels API core pour les README ce run.
+        #[arg(long, default_value_t = 100)]
+        readme: usize,
+        /// Ne cibler que les repos poussés ces N derniers jours (0 : pas de filtre).
         #[arg(long, default_value_t = 0)]
-        readme_top: usize,
+        updated_within: u32,
         /// Nom de la variable d'environnement contenant le jeton GitHub (optionnel).
         #[arg(long, default_value = "GITHUB_TOKEN")]
         token_env: String,
@@ -78,13 +86,31 @@ async fn main() -> Result<()> {
             let n = pipeline::run_score(&pool).await?;
             println!("OK: scores recalculés pour {n} repos");
         }
-        Cmd::Enrich { top, readme_top, token_env } => {
+        Cmd::Enrich { target, max_search, readme, updated_within, token_env } => {
             let token = std::env::var(&token_env).ok();
             if token.is_none() {
-                tracing::warn!("pas de jeton {token_env} : rate limits réduits (60 req/h core, 10/min search)");
+                tracing::warn!(
+                    "pas de jeton {token_env} : rate limits réduits (60 req/h core, 10/min search)"
+                );
             }
-            let n = pipeline::run_enrich(&pool, top, readme_top, token).await?;
-            println!("OK: {n} repos enrichis");
+            let report = pipeline::run_enrich(
+                &pool,
+                &pipeline::EnrichOptions {
+                    target,
+                    max_search_calls: max_search,
+                    readme_budget: readme,
+                    updated_within_days: updated_within,
+                },
+                token,
+            )
+            .await?;
+            println!(
+                "OK enrich: {} nouveaux repos (+{} déjà enrichis rafraîchis) via {} appels search ; {} README ; {} erreurs",
+                report.new_repos, report.already_enriched, report.search_calls, report.readme_fetched, report.errors
+            );
+            for (bucket, n) in &report.by_bucket {
+                println!("  - {bucket}: {n} nouveaux");
+            }
         }
         Cmd::Layout => {
             let stats = pipeline::run_layout(&pool).await?;

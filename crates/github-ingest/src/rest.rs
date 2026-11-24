@@ -44,10 +44,42 @@ struct SearchResponse {
     items: Vec<SearchItem>,
 }
 
+/// Page de résultats search : items mappés + total correspondant à la requête.
+pub struct SearchPage {
+    pub total_count: u64,
+    pub items: Vec<SearchHitRaw>,
+}
+
+impl SearchItem {
+    fn into_hit(self) -> SearchHitRaw {
+        let owner_login = self.owner.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let owner_avatar = self.owner.get("avatar_url").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let license = self.license.as_ref().and_then(|l| l.get("spdx_id")).and_then(|v| v.as_str()).map(|s| s.to_string());
+        SearchHitRaw {
+            id: self.id,
+            full_name: self.full_name,
+            description: self.description,
+            language: self.language,
+            stars: self.stargazers_count,
+            url: self.html_url,
+            topics: self.topics.unwrap_or_default(),
+            forks: self.forks_count,
+            open_issues: self.open_issues_count,
+            watchers: self.watchers_count.unwrap_or(0),
+            created_at: self.created_at,
+            pushed_at: self.pushed_at,
+            homepage: self.homepage.filter(|h| !h.is_empty()),
+            license,
+            is_fork: self.fork,
+            owner_login,
+            owner_avatar,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct SearchItem {
     id: u64,
-    name: String,
     full_name: String,
     description: Option<String>,
     language: Option<String>,
@@ -155,63 +187,72 @@ impl GitHubClient {
         }
     }
 
-    /// Recherche les repos les plus étoilés (API search, max 1000 résultats).
-    pub async fn search_top_by_stars(&mut self, max: usize) -> Result<Vec<SearchHitRaw>> {
-        let mut out = Vec::new();
-        let per_page = 100usize.min(max);
-        let mut page = 1u32;
-        while out.len() < max {
+    /// Recherche générique paginée (API search) : query GitHub complète
+    /// (`stars:1..49`, `language:rust pushed:>...`, etc.), tri et ordre.
+    /// Respecte le gate (10/min sans jeton, 30/min avec) et attend 65 s sur
+    /// 403/429 (Retry-After implicite) avant de réessayer.
+    pub async fn search_repositories(
+        &mut self,
+        query: &str,
+        sort: &str,
+        order: &str,
+        per_page: usize,
+        page: u32,
+    ) -> Result<SearchPage> {
+        let url = format!(
+            "https://api.github.com/search/repositories?q={query}&sort={sort}&order={order}&per_page={}&page={page}",
+            per_page.min(100),
+        );
+        for _ in 0..3 {
             let gate_wait = self.search_gate.saturating_duration_since(std::time::Instant::now());
             if gate_wait > Duration::ZERO {
                 tokio::time::sleep(gate_wait).await;
             }
             self.search_gate = std::time::Instant::now() + self.search_delay();
-            let url = format!(
-                "https://api.github.com/search/repositories?q=stars:%3E1000&sort=stars&order=desc&per_page={per_page}&page={page}"
-            );
             let resp = self.http.get(&url).send().await?;
-            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS || resp.status() == reqwest::StatusCode::FORBIDDEN {
-                tokio::time::sleep(Duration::from_secs(65)).await;
-                self.search_gate = std::time::Instant::now() + Duration::from_secs(65);
+            let status = resp.status();
+            // limite primaire (429) ou secondaire (403 abuse) : attente
+            // honnête via Retry-After / minute de sécurité, avec extrait du
+            // corps pour le diagnostic (aucune erreur avalée silencieusement)
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status == reqwest::StatusCode::FORBIDDEN {
+                let retry_after = resp
+                    .headers()
+                    .get("Retry-After")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok());
+                let body = resp.text().await.unwrap_or_default();
+                let message = body.chars().take(200).collect::<String>();
+                let wait = Duration::from_secs(retry_after.unwrap_or(60).clamp(1, 300));
+                tracing::warn!("search {status} (retry-after={retry_after:?}) attente {wait:?} — {message}");
+                tokio::time::sleep(wait).await;
+                self.search_gate = std::time::Instant::now() + self.search_delay();
                 continue;
             }
             let resp = resp.error_for_status().with_context(|| url.clone())?;
             let sr: SearchResponse = resp.json().await?;
-            if sr.items.is_empty() {
+            let items = sr.items.into_iter().map(SearchItem::into_hit).collect();
+            return Ok(SearchPage { total_count: sr.total_count, items });
+        }
+        anyhow::bail!("rate limit search persistant sur {query:?}");
+    }
+
+    /// Recherche les repos les plus étoilés (API search, max 1000 résultats).
+    pub async fn search_top_by_stars(&mut self, max: usize) -> Result<Vec<SearchHitRaw>> {
+        let mut out = Vec::new();
+        let per_page = 100usize.min(max.max(1));
+        let mut page = 1u32;
+        while out.len() < max {
+            let res = self.search_repositories("stars:%3E1000", "stars", "desc", per_page, page).await?;
+            if res.items.is_empty() {
                 break;
             }
-            for it in sr.items {
-                let owner_login = it.owner.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let owner_avatar = it.owner.get("avatar_url").and_then(|v| v.as_str()).map(|s| s.to_string());
-                let license = it.license.as_ref().and_then(|l| l.get("spdx_id")).and_then(|v| v.as_str()).map(|s| s.to_string());
-                out.push(SearchHitRaw {
-                    id: it.id,
-                    full_name: it.full_name,
-                    description: it.description,
-                    language: it.language,
-                    stars: it.stargazers_count,
-                    url: it.html_url,
-                    topics: it.topics.unwrap_or_default(),
-                    forks: it.forks_count,
-                    open_issues: it.open_issues_count,
-                    watchers: it.watchers_count.unwrap_or(0),
-                    created_at: it.created_at,
-                    pushed_at: it.pushed_at,
-                    homepage: it.homepage.filter(|h| !h.is_empty()),
-                    license,
-                    is_fork: it.fork,
-                    owner_login,
-                    owner_avatar,
-                });
-                if out.len() >= max {
-                    break;
-                }
-            }
-            if out.len() >= sr.total_count as usize || page >= 10 {
+            out.extend(res.items);
+            if out.len() >= res.total_count as usize || out.len() >= max || page >= 10 {
                 break; // limite API search : 1000 résultats
             }
             page += 1;
         }
+        out.truncate(max);
         Ok(out)
     }
 
@@ -271,11 +312,45 @@ impl GitHubClient {
         Ok(Some(meta))
     }
 
-    /// Extrait de README (texte brut, tronqué) — requête core séparée.
+    /// Extrait de README (texte brut, tronqué) — requête core « budgétée » :
+    /// décrémente la reserve core et s'arrête poliment sur 403/429
+    /// (retourne None : l'appelant compte les non-réussites, aucune donnée
+    /// inventée).
     pub async fn fetch_readme_excerpt(&mut self, full_name: &str, max_bytes: usize) -> Option<String> {
+        if self.core_remaining == 0 {
+            let wait = self.core_reset.saturating_duration_since(std::time::Instant::now());
+            if wait > Duration::ZERO {
+                tracing::warn!("rate limit core (README), attente {:?}", wait);
+                tokio::time::sleep(wait).await;
+            }
+            self.core_remaining = if self.token.is_some() { 5000 } else { 60 };
+            self.core_reset = std::time::Instant::now() + Duration::from_secs(3600);
+        }
         let url = format!("https://api.github.com/repos/{full_name}/readme");
-        let mut req = self.http.get(&url).header("Accept", "application/vnd.github.raw");
-        let resp = req.send().await.ok()?;
+        let resp = self.http.get(&url).header("Accept", "application/vnd.github.raw").send().await.ok()?;
+        self.core_remaining = self.core_remaining.saturating_sub(1);
+        if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || resp.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            let reset = resp
+                .headers()
+                .get("X-RateLimit-Reset")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let wait = reset
+                .map(|ts| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs();
+                    Duration::from_secs(ts.saturating_sub(now) + 1)
+                })
+                .unwrap_or(Duration::from_secs(60));
+            tracing::warn!("rate limit (README {full_name}), arrêt du budget : attente {:?} conseillée", wait);
+            self.core_remaining = 0;
+            self.core_reset = std::time::Instant::now() + wait;
+            return None;
+        }
         if resp.status() != 200 {
             return None;
         }
@@ -300,25 +375,11 @@ impl GitHubClient {
             return Ok(None);
         }
         let sr: SearchResponse = resp.json().await?;
-        Ok(sr.items.into_iter().find(|i| i.full_name.eq_ignore_ascii_case(owner_repo)).map(|it| SearchHitRaw {
-            id: it.id,
-            full_name: it.full_name,
-            description: it.description,
-            language: it.language,
-            stars: it.stargazers_count,
-            url: it.html_url,
-            topics: it.topics.unwrap_or_default(),
-            forks: it.forks_count,
-            open_issues: it.open_issues_count,
-            watchers: it.watchers_count.unwrap_or(0),
-            created_at: it.created_at,
-            pushed_at: it.pushed_at,
-            homepage: it.homepage.filter(|h| !h.is_empty()),
-            license: it.license.as_ref().and_then(|l| l.get("spdx_id")).and_then(|v| v.as_str()).map(|s| s.to_string()),
-            is_fork: it.fork,
-            owner_login: it.owner.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            owner_avatar: it.owner.get("avatar_url").and_then(|v| v.as_str()).map(|s| s.to_string()),
-        }))
+        Ok(sr
+            .items
+            .into_iter()
+            .map(SearchItem::into_hit)
+            .find(|i| i.full_name.eq_ignore_ascii_case(owner_repo)))
     }
 }
 

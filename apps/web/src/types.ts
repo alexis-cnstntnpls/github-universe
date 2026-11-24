@@ -167,6 +167,13 @@ export interface DataCoverage {
   covered_30d: boolean;
 }
 
+export interface Population {
+  observed: number;
+  enriched: number;
+  classified: number;
+  positioned: number;
+}
+
 export interface GlobalStats {
   repos_indexed: number;
   events_processed: number;
@@ -176,6 +183,7 @@ export interface GlobalStats {
   most_active_24h: SearchHit[];
   newest_galaxies: GalaxyInfo[];
   data_coverage: DataCoverage;
+  population?: Population;
 }
 
 export interface SimilarRepo {

@@ -19,7 +19,7 @@ use axum::{
 };
 use gu_data_model::wire::{RegionTile, WireAgg, WireLink, WireStar};
 use gu_data_model::{
-    language_color, language_id, DataCoverage, GlobalStats, LangCount, RepoDetail, RepoRelation,
+    language_color, language_id, DataCoverage, GlobalStats, LangCount, Population, RepoDetail, RepoRelation,
     SearchHit, SimilarRepo, UniverseMeta, GalaxyInfo, RelationKind,
 };
 use gu_spatial::NodeCode;
@@ -249,6 +249,24 @@ async fn stats(State(st): State<AppState>) -> Result<Json<GlobalStats>, StatusCo
         })
         .collect();
     let gals = galaxies(State(st.clone())).await.ok().map(|j| j.0).unwrap_or_default();
+    // périmètres DIFFÉRENCIÉS (audit P1) : observés ≠ enrichis ≠ classifiés ≠
+    // positionnés — jamais présenter les observés comme indexés
+    let pop = sqlx::query_as::<_, (i64, i64, i64, i64)>(
+        r#"SELECT
+             (SELECT count(*) FROM repos),
+             (SELECT count(*) FROM repos WHERE enriched),
+             (SELECT count(*) FROM repos WHERE community_id IS NOT NULL),
+             (SELECT count(*) FROM repos WHERE pos IS NOT NULL)"#,
+    )
+    .fetch_one(&st.pool)
+    .await
+    .map(|(o, e, c, p)| Population {
+        observed: o as u64,
+        enriched: e as u64,
+        classified: c as u64,
+        positioned: p as u64,
+    })
+    .unwrap_or(Population { observed: 0, enriched: 0, classified: 0, positioned: 0 });
     // couverture réelle : ne présente JAMAIS une fenêtre non couverte comme
     // une tendance 7 j valide
     let coverage = data_coverage(&st.pool).await;
@@ -266,6 +284,7 @@ async fn stats(State(st): State<AppState>) -> Result<Json<GlobalStats>, StatusCo
         most_active_24h,
         newest_galaxies: gals,
         data_coverage: coverage,
+        population: pop,
     }))
 }
 
