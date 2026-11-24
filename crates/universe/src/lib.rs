@@ -488,6 +488,13 @@ pub fn layout_universe(repos: &[RepoFeatures]) -> LayoutOutput {
             count: count as u64,
             shape,
             activity: (galaxy_activity / count.max(1) as f32).clamp(0.0, 1.0),
+            // base réelle du disque où vivent les étoiles ci-dessus :
+            // l'impostor lointain s'aligne dessus
+            basis: [
+                [eu.x, eu.y, eu.z],
+                [ev.x, ev.y, ev.z],
+                [en.x, en.y, en.z],
+            ],
         });
     }
 
