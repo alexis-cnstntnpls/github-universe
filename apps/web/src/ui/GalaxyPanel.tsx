@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
-import { gu } from '../gu';
 import type { GalaxyDetail } from '../types';
 
 const fmtStars = (n: number) => {
@@ -59,9 +58,8 @@ export default function GalaxyPanel({
 
           <button
             className="primary-btn"
-            onClick={() =>
-              gu.visitGalaxyFlagship(d.center[0], d.center[1], d.center[2], d.radius)
-            }
+            disabled={d.top_repos.length === 0}
+            onClick={() => { if (d.top_repos[0]) onOpenRepo(d.top_repos[0].id); }}
           >
             Visiter le projet phare ▸
           </button>

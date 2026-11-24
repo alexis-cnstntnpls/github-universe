@@ -3,6 +3,7 @@
 // vivent dans le wasm.
 
 import type { LabelHit, NavState, PickHit, Stats } from './types';
+import { api } from './api';
 
 // Le module wasm-pack (target web) est servi statiquement depuis /pkg.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -26,6 +27,13 @@ export class GuBridge {
   ready = false;
   deviceInfo = '';
   private inflight = new Set<string>();
+  private navigationEpoch = 0;
+  private repoNavigationListeners = new Set<(id: string | number) => void>();
+
+  onRepoNavigation(fn: (id: string | number) => void): Unsub {
+    this.repoNavigationListeners.add(fn);
+    return () => this.repoNavigationListeners.delete(fn);
+  }
   private statsListeners = new Set<(s: Stats) => void>();
   private labelsListeners = new Set<(l: LabelHit[]) => void>();
   private pickListeners = new Set<(h: PickHit | null) => void>();
@@ -92,13 +100,18 @@ export class GuBridge {
     const key = `${depth}:${code.toString()}`;
     if (this.inflight.has(key) || !this.app) return;
     this.inflight.add(key);
+    const app = this.app;
+    const codeStr = String(code);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
     try {
-      const codeStr = key.split(':')[1];
-      const r = await fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(codeStr)}`);
+      const r = await fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(codeStr)}`, { signal: controller.signal });
+      if (this.app !== app) return;
       if (r.ok && r.status === 200) {
         const buf = await r.arrayBuffer();
         if (buf.byteLength > 0) {
-          this.app.ingestRegion(new Uint8Array(buf));
+          if (this.app !== app) return;
+          app.ingestRegion(new Uint8Array(buf));
           return; // succès : pending nettoyé par l'ingestion
         }
         // 200 vide : région sans données — terminal
@@ -112,8 +125,9 @@ export class GuBridge {
       }
     } catch {
       // réseau tombé : signale l'échec pour un retry avec backoff
-      this.app.onRegionResult(depth, code, false, false);
+      if (this.app === app) app.onRegionResult(depth, codeStr, false, false);
     } finally {
+      clearTimeout(timer);
       this.inflight.delete(key);
     }
   }
@@ -154,6 +168,7 @@ export class GuBridge {
     this.app?.wheel(dy);
   }
   pick(x: number, y: number): PickHit | null {
+    this.navigationEpoch++;
     return this.app ? this.app.pick(x, y) : null;
   }
   hover(x: number, y: number): PickHit | null {
@@ -162,15 +177,47 @@ export class GuBridge {
   flyToRepo(id: bigint): boolean {
     return this.app ? this.app.flyToRepo(id) : false;
   }
+
+  /** Resolve the canonical repository even when its spatial tile is not cached. */
+  async navigateRepo(id: string | number, knownPos?: [number, number, number]): Promise<void> {
+    const epoch = ++this.navigationEpoch;
+    if (!this.app) return;
+    const valid = (p: [number, number, number] | undefined): p is [number, number, number] =>
+      !!p && p.every(Number.isFinite) && p.some(v => v !== 0);
+    const notify = () => this.repoNavigationListeners.forEach(f => f(id));
+    if (this.app.flyToRepo(BigInt(id))) { notify(); return; }
+    let pos = knownPos;
+    if (!valid(pos)) {
+      const detail = await api.repo(id);
+      if (epoch !== this.navigationEpoch) return;
+      if (!detail) {
+        this.errorListeners.forEach(f => f('Impossible de charger ce repository.'));
+        return;
+      }
+      pos = detail.pos;
+    }
+    if (epoch !== this.navigationEpoch) return;
+    if (valid(pos)) {
+      this.app.flyToPos(pos[0], pos[1], pos[2], 800);
+      this.app.select(BigInt(id));
+    } else {
+      // Observed but not positioned: open metadata, never fly to the black hole.
+      this.app.select(null);
+    }
+    notify();
+  }
   flyToPos(x: number, y: number, z: number, dist: number): void {
+    this.navigationEpoch++;
     this.app?.flyToPos(x, y, z, dist);
   }
   /** Vue galaxie isolée PAR IDENTITÉ (community_id stable), pas par sphère. */
   flyToGalaxy(community: number, x: number, y: number, z: number, radius: number): void {
+    this.navigationEpoch++;
     this.app?.flyToGalaxy(community, x, y, z, radius);
   }
   /** Annulation immédiate du voyage cinématique (Échap). */
   cancelTravel(): void {
+    this.navigationEpoch++;
     this.app?.cancelTravel();
   }
   /** État de navigation typé du moteur (source de vérité). */

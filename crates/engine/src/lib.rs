@@ -1423,9 +1423,10 @@ impl Engine {
             && self.input.wheel > 0.0
             && self.camera.atlas.distance() >= gu_camera::GLOBAL_ATLAS_DISTANCE
         {
-            self.focus = None;
-            if !matches!(self.selection, Selection::Universe) {
+            let had_focus = self.focus.take().is_some();
+            if had_focus || !matches!(self.selection, Selection::Universe) {
                 self.apply_selection(Selection::Universe);
+                (self.callbacks.on_pick)(None);
             }
         }
         let cam = self.camera.position();
