@@ -88,6 +88,41 @@ export interface LangInfo {
   stars: number;
 }
 
+export interface GalaxyLang {
+  language: string;
+  count: number;
+  stars: number;
+}
+export interface GalaxyRepo {
+  id: number;
+  name: string;
+  description: string | null;
+  stars: number;
+  language: string | null;
+  pos: number[] | null;
+  gained_24h: number | null;
+}
+export interface GalaxyNeighbor {
+  id: number;
+  name: string;
+  distance: number;
+}
+export interface GalaxyDetail {
+  id: number;
+  name: string;
+  color: string;
+  center: number[];
+  radius: number;
+  shape: string;
+  repo_count: number;
+  indexed_count: number;
+  languages: GalaxyLang[];
+  top_repos: GalaxyRepo[];
+  growing: GalaxyRepo[];
+  coverage_hours: number;
+  neighbors: GalaxyNeighbor[];
+}
+
 export interface GalaxyInfo {
   id: number;
   label: string;

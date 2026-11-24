@@ -1,4 +1,4 @@
-import type { GalaxyInfo, GlobalStats, LangInfo, RepoDetail, SearchHit, UniverseMeta } from './types';
+import type { GalaxyDetail, GalaxyInfo, GlobalStats, LangInfo, RepoDetail, SearchHit, UniverseMeta } from './types';
 
 // Petit client REST vers le backend Rust (axum). En l'absence de backend
 // (démo moteur autonome), les appels échouent silencieusement et l'UI
@@ -18,6 +18,7 @@ export const api = {
   meta: () => get<UniverseMeta>('/api/meta'),
   stats: () => get<GlobalStats>('/api/stats'),
   galaxies: () => get<GalaxyInfo[]>('/api/galaxies'),
+  galaxy: (id: number) => get<GalaxyDetail>(`/api/galaxy/${id}`),
   languages: () => get<LangInfo[]>('/api/languages'),
   search: (q: string) => get<{ hits: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=12`),
   repo: (id: string | number) => get<RepoDetail>(`/api/repo/${id}`),

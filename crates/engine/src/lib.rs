@@ -235,8 +235,6 @@ pub struct Engine {
     system: Option<StarSystem>,
     /// étoile voulue pour le système (retentative à l'arrivée des tuiles).
     system_want: Option<RepoId>,
-    /// recherche de l'étoile amiral après un clic galaxie : (centre, rayon, ttl).
-    system_search: Option<(DVec3, f64, f32)>,
     /// throttle des retentatives de construction (star_info est un scan).
     system_retry: f32,
     last_frame: Instant,
@@ -553,7 +551,6 @@ impl Engine {
             meteor_lanes: meteor_lanes(),
             system: None,
             system_want: None,
-            system_search: None,
             system_retry: 0.0,
             last_frame: Instant::now(),
             frame_ms_ema: 16.7,
@@ -714,14 +711,28 @@ impl Engine {
         self.camera.fly_to(DVec3::from(pos), approach_dist);
     }
 
-    /// Vol vers une galaxie + sélection automatique de son étoile amiral
-    /// (le repo le plus populaire de la communauté) dès que ses tuiles sont
-    /// chargées → le mini-système planétaire apparaît à l'arrivée.
+    /// Vol vers une galaxie. SANS sélection automatique : l'utilisateur
+    /// observe la galaxie (fiche galaxie ouverte) et décide ensuite s'il
+    /// visite son projet phare via `visit_galaxy_flagship`.
     pub fn fly_to_galaxy(&mut self, pos: [f64; 3], radius: f64) {
+        self.camera.fly_to(DVec3::from(pos), (radius * 1.6).max(20000.0));
+    }
+
+    /// Action EXPLICITE « Visiter le projet phare » d'une galaxie : cherche
+    /// le repo le plus populaire chargé autour du centre (vraies données)
+    /// puis vole vers lui et sélectionne son système. C'est l'utilisateur
+    /// qui la déclenche — plus de chaînage automatique.
+    pub fn visit_galaxy_flagship(&mut self, pos: [f64; 3], radius: f64) {
         let center = DVec3::from(pos);
-        self.camera.fly_to(center, (radius * 1.6).max(20000.0));
-        self.system_search = Some((center, radius.max(12000.0), 8.0));
-        self.system_retry = 0.0;
+        if let Some(id) = self.universe.biggest_star_near(center, radius.max(12000.0)) {
+            if let Some((spos, _)) = self.universe.by_id.get(&id) {
+                self.camera.fly_to(DVec3::from(*spos), 130.0);
+            }
+            self.select(Some(id));
+        }
+        // pas de flagship chargé : les tuiles arrivent, l'appelant affichera
+        // l'état (retour bool plus tard si nécessaire — ici silencieux côté
+        // caméra mais la sélection n'est pas forcée)
     }
 
     /// Picking des planètes orbitales (positions recalculées CPU, même
@@ -930,29 +941,6 @@ impl Engine {
 
     /// Tente la construction du système si les données voulues sont prêtes.
     fn update_system_state(&mut self, dt: f32) {
-        // clic galaxie : cherche l'étoile amiral (repo le plus populaire réel
-        // près du centre visé) dès que les tuiles la contenant arrivent.
-        if let Some((center, radius, ttl)) = self.system_search {
-            let ttl = ttl - dt;
-            if ttl <= 0.0 {
-                self.system_search = None;
-            } else {
-                self.system_search = Some((center, radius, ttl));
-                self.system_retry -= dt;
-                if self.system_retry <= 0.0 {
-                    self.system_retry = 0.4;
-                    if let Some(id) = self.universe.biggest_star_near(center, radius) {
-                        self.system_search = None;
-                        // chainage cinématique : de la vue galaxique vers
-                        // l'étoile amiral — les planètes deviennent visibles.
-                        if let Some((pos, _)) = self.universe.by_id.get(&id) {
-                            self.camera.fly_to(DVec3::from(*pos), 130.0);
-                        }
-                        self.select(Some(id));
-                    }
-                }
-            }
-        }
         // étoile sélectionnée : construit dès que chargée (streaming async)
         if let Some(id) = self.system_want {
             let built = self.system.as_ref().map(|s| s.star_id) == Some(id);

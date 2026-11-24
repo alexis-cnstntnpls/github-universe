@@ -43,6 +43,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/region", get(region))
         .route("/api/repo/{id}", get(repo_detail))
         .route("/api/search", get(search))
+        .route("/api/galaxy/{id}", get(galaxy_detail))
         .route("/api/fetch", get(fetch_repo))
         .with_state(state)
 }
@@ -196,6 +197,179 @@ async fn stats(State(st): State<AppState>) -> Result<Json<GlobalStats>, StatusCo
         newest_galaxies: gals,
     }))
 }
+
+// ---------------------------------------------------------------------------
+// /api/galaxy/{id} — fiche galaxie (données réelles de la communauté)
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+pub struct GalaxyLang {
+    pub language: String,
+    pub count: i64,
+    pub stars: i64,
+}
+
+#[derive(serde::Serialize)]
+pub struct GalaxyRepo {
+    pub id: u64,
+    pub name: String,
+    pub description: Option<String>,
+    pub stars: i64,
+    pub language: Option<String>,
+    pub pos: Option<Vec<f64>>,
+    pub gained_24h: Option<i64>,
+}
+
+#[derive(serde::Serialize)]
+pub struct GalaxyDetail {
+    pub id: i32,
+    pub name: String,
+    pub color: String,
+    pub center: Vec<f64>,
+    pub radius: f64,
+    pub shape: String,
+    pub repo_count: i64,
+    pub indexed_count: i64,   // repos réellement positionnés (pos non null)
+    pub languages: Vec<GalaxyLang>,
+    pub top_repos: Vec<GalaxyRepo>,
+    pub growing: Vec<GalaxyRepo>,
+    /// heures de couverture des événements agrégés (périmètre honnête)
+    pub coverage_hours: i64,
+    pub neighbors: Vec<GalaxyNeighbor>,
+}
+
+#[derive(serde::Serialize)]
+pub struct GalaxyNeighbor {
+    pub id: i32,
+    pub name: String,
+    pub distance: f64,
+}
+
+async fn galaxy_detail(
+    State(st): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<i32>,
+) -> Result<Json<GalaxyDetail>, StatusCode> {
+    use std::collections::HashMap;
+    let g = sqlx::query("SELECT id, name, color, center, radius, shape, repo_count FROM communities WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&st.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let langs = sqlx::query(
+        "SELECT language, count(*) AS count, COALESCE(sum(stars),0) AS stars FROM repos
+         WHERE community_id = $1 AND language IS NOT NULL
+         GROUP BY language ORDER BY stars DESC NULLS LAST LIMIT 6",
+    )
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let indexed: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM repos WHERE community_id = $1 AND pos IS NOT NULL",
+    )
+    .bind(id)
+    .fetch_one(&st.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let map_rows = |rows: Vec<sqlx::postgres::PgRow>| {
+        rows.iter()
+            .map(|r| GalaxyRepo {
+                id: r.get::<i64, _>("id") as u64,
+                name: r.get("name_with_owner"),
+                description: r.get("description"),
+                stars: r.get::<i32, _>("stars") as i64, // INT4 en base (jamais i64 direct)
+                language: r.get("language"),
+                pos: r.get::<Option<Vec<f64>>, _>("pos"),
+                gained_24h: r.get::<Option<i32>, _>("stars_gained_24h").map(|v| v as i64),
+            })
+            .collect()
+    };
+
+    let top = sqlx::query(
+        r#"SELECT id, name_with_owner, description, stars, language, pos, stars_gained_24h
+           FROM repos WHERE community_id = $1 AND pos IS NOT NULL
+           ORDER BY stars DESC NULLS LAST LIMIT 20"#,
+    )
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let growing = sqlx::query(
+        r#"SELECT id, name_with_owner, description, stars, language, pos, stars_gained_24h
+           FROM repos WHERE community_id = $1 AND pos IS NOT NULL
+             AND stars_gained_24h IS NOT NULL AND stars_gained_24h > 0
+           ORDER BY stars_gained_24h DESC NULLS LAST LIMIT 10"#,
+    )
+    .bind(id)
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // couverture réelle des événements : heures DISTINCTES importées
+    // (périmètre honnête : « activité observée sur N heures », pas « GitHub »)
+    let cov: Option<(i64,)> = sqlx::query_as(
+        "SELECT count(DISTINCT hour)::bigint FROM repo_events_hourly WHERE stars+pushes+forks+prs+issues+releases > 0",
+    )
+    .fetch_one(&st.pool)
+    .await
+    .ok();
+    let hours = cov.map(|(h,)| h).unwrap_or(0);
+
+    // voisines : distance euclidienne des centres (vraies positions)
+    let center: Vec<f64> = g.get::<Vec<f64>, _>("center");
+    let neighbors = sqlx::query(
+        r#"SELECT id, name, center FROM communities WHERE id != $1
+           ORDER BY ((center[1]-$2)*(center[1]-$2) + (center[2]-$3)*(center[2]-$3) + (center[3]-$4)*(center[3]-$4)) ASC
+           LIMIT 5"#,
+    )
+    .bind(id)
+    .bind(center.first().copied().unwrap_or(0.0))
+    .bind(center.get(1).copied().unwrap_or(0.0))
+    .bind(center.get(2).copied().unwrap_or(0.0))
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let neighbors: Vec<GalaxyNeighbor> = neighbors
+        .iter()
+        .map(|r| {
+            let c: Vec<f64> = r.get("center");
+            let dx = c.first().copied().unwrap_or(0.0) - center.first().copied().unwrap_or(0.0);
+            let dy = c.get(1).copied().unwrap_or(0.0) - center.get(1).copied().unwrap_or(0.0);
+            let dz = c.get(2).copied().unwrap_or(0.0) - center.get(2).copied().unwrap_or(0.0);
+            GalaxyNeighbor { id: r.get("id"), name: r.get("name"), distance: (dx * dx + dy * dy + dz * dz).sqrt() }
+        })
+        .collect();
+
+    Ok(Json(GalaxyDetail {
+        id: r2id(&g),
+        name: g.get("name"),
+        color: g.get("color"),
+        center,
+        radius: g.get("radius"),
+        shape: g.get("shape"),
+        repo_count: g.get::<i32, _>("repo_count") as i64,
+        indexed_count: indexed.0,
+        languages: langs
+            .iter()
+            .map(|r| GalaxyLang {
+                language: r.get("language"),
+                count: r.get("count"),
+                stars: r.get("stars"),
+            })
+            .collect(),
+        top_repos: map_rows(top),
+        growing: map_rows(growing),
+        coverage_hours: hours,
+        neighbors,
+    }))
+}
+
+fn r2id(r: &sqlx::postgres::PgRow) -> i32 { r.get("id") }
 
 // ---------------------------------------------------------------------------
 // /api/galaxies
