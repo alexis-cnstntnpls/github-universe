@@ -322,9 +322,15 @@ impl CameraRig {
                     // synchronisés à chaque frame de transition ; on garantit
                     // l'alignement exact avec self.pos.
                     let d = self.atlas.distance();
-                    self.atlas.target = self.pos + self.forward() * d;
+                    let (yaw, pitch) = quat_to_yaw_pitch(self.quat);
+                    self.atlas.yaw = yaw;
+                    self.atlas.pitch = pitch;
+                    self.atlas.target = self.pos + self.atlas.direction() * d;
                 }
                 CameraMode::Free => {
+                    let (yaw, pitch) = quat_to_yaw_pitch(self.quat);
+                    self.free.yaw = yaw;
+                    self.free.pitch = pitch;
                     self.free.pos = self.pos;
                     self.free.vel = DVec3::ZERO;
                 }
@@ -392,7 +398,8 @@ impl CameraRig {
         let dur = (0.9 + (self.pos.distance(target).max(1.0)).log10().max(0.0) * 0.35)
             .clamp(1.0, 3.2);
         let to_quat = {
-            let dir = (target - self.pos).normalize_or_zero();
+            let delta = target - self.pos;
+            let dir = if delta.length_squared() > 1e-12 { delta.normalize() } else { self.forward() };
             let (yaw, pitch) = dir_to_yaw_pitch(dir);
             orientation_quat(yaw, pitch)
         };
@@ -427,7 +434,7 @@ impl CameraRig {
                     from_quat: self.quat,
                     from_target: self.pos + self.forward() * 1000.0,
                     from_log_dist: 0.0,
-                    to_pos: target + dir_from_yaw_pitch(0.6, 0.35) * approach_dist,
+                    to_pos: target - (to_quat * Vec3::NEG_Z).as_dvec3() * approach_dist.max(0.5),
                     to_quat,
                     to_target: target,
                     to_log_dist: 0.0,
@@ -443,6 +450,13 @@ impl CameraRig {
         let dt = dt as f64;
         if dt <= 0.0 {
             return;
+        }
+        // Any deliberate camera input cancels a flight before processing it.
+        if self.transition.is_some() && (input.wheel != 0.0 || input.look_dx != 0.0
+            || input.look_dy != 0.0 || input.pan_dx != 0.0 || input.pan_dy != 0.0
+            || (self.mode == CameraMode::Free && (input.move_fwd != 0.0
+                || input.move_strafe != 0.0 || input.move_up != 0.0))) {
+            self.interrupt_travel();
         }
         // 1. transition en cours
         if let Some(tr) = &mut self.transition {
@@ -470,6 +484,9 @@ impl CameraRig {
                     self.atlas.log_dist = tr.to_log_dist;
                 } else {
                     self.free.pos = tr.to_pos;
+                    let (yaw, pitch) = quat_to_yaw_pitch(tr.to_quat);
+                    self.free.yaw = yaw;
+                    self.free.pitch = pitch;
                 }
                 let mode = tr.to_mode;
                 self.transition = None;
@@ -663,6 +680,16 @@ mod tests {
             assert!((clip.x / clip.w).abs() < 1e-5);
             assert!((clip.y / clip.w).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn wheel_interrupts_flight_without_losing_global_center() {
+        let mut rig = CameraRig::new();
+        rig.fly_to(DVec3::new(500_000.0, 200_000.0, 300_000.0), 100.0);
+        rig.update(0.1, &InputState::default());
+        rig.update(0.016, &InputState { wheel: 3.0, ..Default::default() });
+        assert!(rig.transition.is_none());
+        assert_eq!(rig.atlas.target, DVec3::ZERO);
     }
 
     #[test]

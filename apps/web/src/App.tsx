@@ -539,6 +539,7 @@ export default function App() {
       await gu.createApp('scene', { bloom: true, auto_quality: true, ...(auto ? { debug_offscreen: true } : {}) });
       gu.onStats(setEngineStats);
       gu.onLabels(setLabels);
+      gu.onRepoNavigation((id) => { setSelectedGalaxy(null); setSelectedRepo(id); });
       gu.onPick((h) => {
         setPicked(h);
         // Rust already applies the typed selection; never treat a galaxy ID as a repo ID.
@@ -785,8 +786,7 @@ export default function App() {
         } else if (hit) {
           // ÉTOILE ou PLANÈTE (kinds 0 et 2) : les deux ciblent un repo —
           // une planète voyage vers l'étoile canonique du repo lié.
-          setSelectedRepo((hit as PickHit).id);
-          gu.flyToRepo(BigInt((hit as PickHit).id));
+          void gu.navigateRepo(hit.id);
         } else {
           setSelectedRepo(null);
           gu.select(null);
@@ -935,9 +935,7 @@ export default function App() {
         <GalaxyPanel
           galaxyId={selectedGalaxy}
           onOpenRepo={(id) => {
-            setSelectedGalaxy(null);
-            setSelectedRepo(id);
-            gu.flyToRepo(BigInt(id));
+            void gu.navigateRepo(id);
           }}
           onClose={() => setSelectedGalaxy(null)}
         />
