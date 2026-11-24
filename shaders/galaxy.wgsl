@@ -26,7 +26,8 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
-    focus: vec4<f32>,    // xyz = centre monde de la galaxie isolée, w = rayon (0 = off)
+    focus: vec4<f32>,      // xyz centre, w = COMMUNITY_ID de la vue isolée (0 = off)
+    focus_geo: vec4<f32>, // sphère de la vue isolée : xyz centre, w rayon (couches décoratives)
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -103,35 +104,57 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     // VUE GALAXIE ISOLÉE : les autres galaxies disparaissent entièrement
     // (l'utilisateur observe UNE communauté) ; le voile de la galaxie
     // visitée s'atténue — les étoiles surdimensionnées dominent.
-    if (G.focus.w > 0.0) {
-        let dc = length(center - G.focus.xyz);
-        if (dc > G.focus.w * 0.8) {
+    if (G.focus.w > 0.5) {
+        // voile : sphère géométrique (l'impostor n'a pas de community_id)
+        let dc = length(center - G.focus_geo.xyz);
+        if (dc > G.focus_geo.w * 0.8) {
             opacity = 0.0;
         } else {
             opacity *= 0.5;
         }
     }
 
+    // GARDE ARRIÈRE-CAMÉRA (audit P0) : la galaxie entièrement derrière la
+    // caméra ne doit rien rasteriser — sans cette garde le quad traversait
+    // l'écran (projection w<0 retournée).
+    let cclip = G.view_proj * vec4<f32>(rel, 1.0);
+    if (cclip.w <= 0.0) {
+        var out_b: VOut;
+        out_b.pos = vec4<f32>(4.0e9, 4.0e9, 0.5, 1.0);
+        out_b.hit_local = vec3<f32>(0.0);
+        out_b.params = vec4<f32>(gx.color.w, 0.0, 3.0, gx.eu.w);
+        out_b.color = vec3<f32>(0.0);
+        out_b.extra = vec3<f32>(0.0);
+        return out_b;
+    }
+
     // base écran : right/up caméra depuis la matrice inverse vue-projection
     let inv = G.inv_view_proj;
     let right = normalize(vec3<f32>(inv[0].x, inv[1].x, inv[2].x));
     let up = normalize(vec3<f32>(inv[0].y, inv[1].y, inv[2].y));
-    let size_world = (rpx * 1.30 + 10.0) / max(G.proj_scale, 1e-4);
-    let corner = center + (right * q.x * 0.5 + up * q.y * 0.5) * size_world;
 
-    // intersection rayon(caméra→corner) / plan du disque (normale en)
-    let rd = normalize(corner - G.cam_pos.xyz);
+    // taille du billboard EN WORLD : N px ↔ N·dist/proj_scale (conversion
+    // dépendant de la PROFONDEUR — avant, la marge de 10 px était convertie
+    // sans ×dist : sous-pixelaire de près, démesurée de loin).
+    let size_world = dist * (rpx * 1.30 + 10.0) / max(G.proj_scale, 1e-4);
+
+    // intersection rayon(caméra→corner) / plan du disque (normale en) —
+    // TOUT en cam-relatif : la caméra est l'origine, `rel` = centre−cam.
+    let corner_rel = rel + (right * q.x * 0.5 + up * q.y * 0.5) * size_world;
+    let rd = normalize(corner_rel);
     let n = gx.en.xyz;
     let denom = dot(n, rd);
+    // vue par la tranche : la ligne reste lisible mais ne claque pas
+    opacity *= clamp(abs(denom) * 6.0, 0.30, 1.0);
     // plan quasi parallèle au rayon (vue par la tranche exacte) : la
     // contribution est nulle de toute façon (disque = ligne) — fallback
     // qui pousse le point d'impact hors du disque → fragment ignoré
     let dm = select(1e-4, denom, abs(denom) >= 1e-4);
-    let t = dot(n, center - G.cam_pos.xyz) / dm;
-    let hit = G.cam_pos.xyz + rd * max(t, 0.0);
+    let t = dot(n, rel) / dm;
+    let hit = rd * max(t, 0.0);
 
     // base galaxie : local = (dot u, dot n, dot v) — y = hauteur disque
-    let d = hit - center;
+    let d = hit - rel;
     let hit_local = vec3<f32>(
         dot(d, gx.eu.xyz) / radius,
         dot(d, gx.en.xyz) / radius,
@@ -139,7 +162,13 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     );
 
     var out: VOut;
-    out.pos = G.view_proj * vec4<f32>(corner, 1.0);
+    // CONVENTION CORRIGÉE (audit P0) : G.view_proj est SANS TRANSLATION —
+    // toute la scène rend du cam-relatif. Avant, le quad construit autour
+    // du centre ABSOLU (1e5–1e6) était passé tel quel : l'impostor était
+    // projeté à la direction |centre| vue depuis l'ORIGINE DU MONDE, pas
+    // depuis la caméra → voiles DÉCALÉS dès que la caméra bougeait
+    // (la plainte « halos non alignés avec leurs galaxies »).
+    out.pos = G.view_proj * vec4<f32>(corner_rel, 1.0);
     out.hit_local = hit_local;
     out.params = vec4<f32>(gx.color.w, opacity, 3.0, gx.eu.w);
     out.color = gx.color.rgb;
@@ -172,7 +201,11 @@ fn gtfbm(p: vec3<f32>) -> f32 {
 fn arm_density(theta: f32, r: f32, arms: f32, wind: f32, pitch: f32) -> f32 {
     if (r < 0.045) { return 0.0; }  // cœur vide : le bulbe règne
     let spacing = TAU / arms;
-    let theta_arm = -wind * log(max(r, 1e-4) / pitch);
+    // PHASE ALIGNÉE sur le layout Rust (universe/src/lib.rs) :
+    // wind_layout = 2.6·max(0, ln(r/(0.07·R))) — le .max(0.0) empêche les
+    // bras de « reboucler » dans les 7 % internes du disque ; le shader
+    // l'omettait → déphasage des bras au niveau du bulbe (audit P0).
+    let theta_arm = -wind * max(log(max(r, 1e-4) / pitch), 0.0);
     let d = abs(pmod(theta - theta_arm, spacing) - spacing * 0.5);
     // largeur angulaire ≈ bruit d'angle réel des amas du layout (±0.4 rad)
     let w_ang = 0.46;

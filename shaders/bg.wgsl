@@ -27,7 +27,8 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
-    focus: vec4<f32>,    // xyz = centre monde de la galaxie isolée, w = rayon (0 = off)
+    focus: vec4<f32>,      // xyz centre, w = COMMUNITY_ID de la vue isolée (0 = off)
+    focus_geo: vec4<f32>, // sphère de la vue isolée : xyz centre, w rayon (couches décoratives)
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -261,7 +262,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // globale (centre de l'univers) — dans une galaxie isolée il disparaît,
     // sauf si la communauté visitée englobe justement le centre du monde.
     var bhe = bh;
-    if (G.focus.w > 0.0 && length(G.focus.xyz) > G.focus.w * 0.9) {
+    if (G.focus.w > 0.5 && length(G.focus_geo.xyz) > G.focus_geo.w * 0.9) {
         bhe = vec4<f32>(vec3<f32>(0.0), 1.0);
     }
     col *= bhe.w;

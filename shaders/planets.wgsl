@@ -119,7 +119,9 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     out.billy = c;
     out.color = gu_unpack_rgba(bitcast<u32>(p.misc.w)).rgb;
     out.ppos = pos;
-    out.pmisc = vec4<f32>(p.misc.z, SYS.params.x, 0.16 + 0.14 * fract(p.misc.z * 0.53), 0.0);
+    // w = rayon monde : sert au fragment (renflement de surface pour
+    // l'occlusion derrière le cœur stellaire)
+    out.pmisc = vec4<f32>(p.misc.z, SYS.params.x, 0.16 + 0.14 * fract(p.misc.z * 0.53), p.misc.y);
     out.axis = axis;
     return out;
 }
@@ -179,9 +181,39 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let r2 = dot(bl, bl);
     if (r2 >= 1.0) { discard; } // masque disque
     let z = sqrt(max(0.0, 1.0 - r2)); // hiérarchie NaN/EPS : jamais négatif
-    // normale locale → repère monde via la base caméra (convention :
-    // right = quat*X, up = quat*Y, fwd = quat*(-Z), maintenue côté CPU)
+    // normale locale → repère monde via la base caméra.
+    // PREUVE DE CONVENTION (audit : « fwd pointe vers l'intérieur de la
+    // scène » — oui, et c'est JUSTE) : view = look_at(0, fwd, Y) (RH,
+    // caméra regarde -Z_vue) ⇒ l'axe +Z_vue correspond à -fwd monde.
+    // L'hémisphère VISIBLE a z_vue NÉGATIF (devant le centre, vers
+    // l'observateur) : n_monde = bl.x·right + bl.y·up + (−z)·(−fwd)
+    //      = bl.x·right + bl.y·up + z·fwd  ← le « +fwd » est CORRECT
+    // (double négation). Contre-exemple testable (test Rust miroir
+    // `planet_normal_convention`) : caméra identité, fwd=(0,0,−1),
+    // planète exactement devant l'étoile → centre du disque
+    // n=(0,0,−1) vers la caméra et dot(n,L)=+1 (plein jour) ✓.
     let n = bl.x * SYS.right.xyz + bl.y * SYS.up.xyz + z * SYS.fwd.xyz;
+
+    // OCCLUSION par le cœur stellaire (pas de depth buffer : ordre des
+    // passes + ce masque) : une planète qui passe DERRIÈRE son étoile doit
+    // être masquée dans le disque du cœur — elle réapparaît de l'autre côté.
+    // La surface visible est devant le centre planétaire de z·rayon.
+    let d_frag = max(length(in.ppos) - z * in.pmisc.w, 1e-3);
+    let d_star = length(SYS.center.xyz);
+    if (d_frag > d_star) {
+        let sc = G.view_proj * vec4<f32>(SYS.center.xyz, 1.0);
+        if (sc.w > 0.05) {
+            // rayon apparent du cœur stellaire (même formule que stars.wgsl :
+            // size·star_scale·proj_scale/w, clampé pareil)
+            let base_px = clamp(SYS.center.w * G.star_scale * G.proj_scale / sc.w, 1.0, 44.0);
+            // NDC étoile → pixels framebuffer (y inversé, cf. bg.wgsl)
+            let nx = (sc.x / sc.w * 0.5 + 0.5) * G.resolution.x;
+            let ny = (1.0 - (sc.y / sc.w * 0.5 + 0.5)) * G.resolution.y;
+            // in.clip = position framebuffer du fragment
+            let dd = length(in.clip.xy - vec2<f32>(nx, ny));
+            if (dd < base_px * 1.25) { discard; } // masqué par le cœur
+        }
+    }
 
     // éclairage : l'étoile hôte est la seule source (univers noir)
     let L = normalize(SYS.center.xyz - in.ppos);

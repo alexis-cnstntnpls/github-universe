@@ -18,7 +18,8 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
-    focus: vec4<f32>,    // xyz = centre monde de la galaxie isolée, w = rayon (0 = off)
+    focus: vec4<f32>,      // xyz centre, w = COMMUNITY_ID de la vue isolée (0 = off)
+    focus_geo: vec4<f32>, // sphère de la vue isolée : xyz centre, w rayon (couches décoratives)
 };
 
 struct TileU {
@@ -69,11 +70,12 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     }
     let w = clip.w;
     var focus_fade = 1.0;
-    if (G.focus.w > 0.0) {
+    if (G.focus.w > 0.5) {
         // vue galaxie isolée : les agrégats du reste de l'univers disparaissent
+        // (agrégats = couches décoratives sans identité : sphère géométrique)
         let world_abs = G.cam_pos.xyz + world;
-        let fr = G.focus.w;
-        focus_fade = 1.0 - smoothstep(fr, fr * 1.08, length(world_abs - G.focus.xyz));
+        let fr = G.focus_geo.w;
+        focus_fade = 1.0 - smoothstep(fr, fr * 1.08, length(world_abs - G.focus_geo.xyz));
         if (focus_fade <= 0.02) {
             out.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
             out.uv = c;

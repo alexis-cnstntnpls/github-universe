@@ -35,6 +35,18 @@ export interface Stats {
   synthetic: boolean;
   device: string;
   frame_index: number;
+  // état de navigation CENTRALISÉ (source de vérité = moteur)
+  sel_kind: number; // 0 Universe, 1 Galaxy, 2 Cluster, 3 Repository, 4 Planet, 5 BlackHole
+  sel_id: number;
+  focus_id: number | null; // community_id de la vue isolée (null = vue globale ; 0 = python, id VALIDE)
+  traveling: boolean;
+}
+
+export interface NavState {
+  sel_kind: number;
+  sel_id: number;
+  focus_id: number | null;
+  traveling: boolean;
 }
 
 export interface PickHit {
@@ -120,6 +132,7 @@ export interface GalaxyDetail {
   top_repos: GalaxyRepo[];
   growing: GalaxyRepo[];
   coverage_hours: number;
+  covered_24h?: boolean; // la fenêtre 24 h est réellement couverte par l'archive
   neighbors: GalaxyNeighbor[];
 }
 
@@ -205,6 +218,8 @@ export interface RepoDetail {
   growth_30d: number | null;
   /// Croissance NETTE des stars depuis les snapshots GitHub — SIGNÉE (peut être négative).
   net_growth_7d: number | null;
+  /** intervalle RÉEL entre les deux snapshots (heures) — jamais un faux « 7 j » */
+  net_growth_window_h: number | null;
   /// Couverture réelle de la collecte (heures GH Archive ingérées, fenêtres valables)
   data_coverage: DataCoverage;
   activity_score: number | null;

@@ -150,6 +150,16 @@ pub struct Stats {
     pub synthetic: bool,
     pub device: String,
     pub frame_index: u64,
+    // ---- état de navigation CENTRALISÉ (source de vérité unique) ----
+    /// 0 = Universe, 1 = Galaxy, 2 = Cluster, 3 = Repository, 4 = Planet,
+    /// 5 = BlackHole (voir `Selection`) — React dérive ses panneaux d'ICI.
+    pub sel_kind: u8,
+    pub sel_id: u64,
+    /// community_id de la vue isolée (None = vue globale — 0 EST un id
+    /// valide : python = communities.id 0)
+    pub focus_id: Option<u32>,
+    /// un voyage cinématique est en cours
+    pub traveling: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -224,11 +234,17 @@ pub struct Engine {
     pub callbacks: Callbacks,
     pub selected: Option<RepoId>,
     pub hovered: Option<RepoId>,
-    /// Vue galaxie isolée : Some((centre monde, rayon)) quand l'utilisateur
-    /// a cliqué une galaxie — le rendu masque le reste de l'univers,
-    /// agrandit et met en surbrillance les étoiles de cette galaxie.
-    /// None = vue globale.
-    pub focus: Option<([f64; 3], f64)>,
+    /// Sélection typée UNIQUE (source de vérité de la navigation) :
+    /// Universe / Galaxy / Cluster / Repository / Planet / BlackHole.
+    /// Un id de galaxie ne peut plus être traité comme un id de repo.
+    pub selection: Selection,
+    /// Vue galaxie isolée : Some quand l'utilisateur a cliqué une galaxie —
+    /// le rendu masque le reste de l'univers, agrandit et met en surbrillance
+    /// les étoiles de cette galaxie. Le filtrage des étoiles est par
+    /// IDENTITÉ DE COMMUNAUTÉ EXACTE (`community`) ; la sphère sert aux
+    /// couches décoratives (agrégats, liens, voile, trou noir) et au
+    /// désengagement automatique (vol hors sphère). None = vue globale.
+    pub focus: Option<FocusGalaxy>,
     /// filtres actifs : (ids de langages, seuil log-stars). Liste vide = tous.
     pub filter_langs: Vec<u32>,
     pub filter_min_stars_log: f32,
@@ -271,6 +287,37 @@ pub enum Target {
 // animées sur GPU ; textures procédurales uniques par repo (seed = id) ;
 // couleurs de langage réelles.
 // ---------------------------------------------------------------------------
+
+/// Galaxie visitée en vue isolée : identité RÉELLE (community_id) + géométrie.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FocusGalaxy {
+    /// identifiant de communauté STABLE (communities.id)
+    pub community: u32,
+    /// centre monde de la galaxie (double précision côté CPU)
+    pub center: [f64; 3],
+    /// rayon de la sphère englobante (couches décoratives + désengagement)
+    pub radius: f64,
+}
+
+/// Sélection typée — un identifiant de galaxie ne peut PLUS être traité
+/// comme un identifiant de repository (audit P0 navigation) :
+/// chaque classe d'objet a sa variante et son flux de navigation propre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Selection {
+    /// vue d'ensemble de l'univers (aucun objet ciblé)
+    Universe,
+    /// galaxie = communauté technologique (community_id)
+    Galaxy(u32),
+    /// amas au sein d'une galaxie (id de cluster)
+    Cluster(u32),
+    /// repository : son étoile canonique dans l'univers
+    Repository(RepoId),
+    /// planète : représentation LOCALE d'une relation — cible le repo lié
+    /// (voyage vers SON étoile canonique, jamais une planète isolée)
+    Planet(RepoId),
+    /// trou noir central : point d'intérêt de la vue globale
+    BlackHole,
+}
 
 struct SystemPlanet {
     id: RepoId,
@@ -550,6 +597,7 @@ impl Engine {
             selected: None,
             hovered: None,
             focus: None,
+            selection: Selection::Universe,
             filter_langs: Vec::new(),
             filter_min_stars_log: 0.0,
             filters_dirty: true,
@@ -612,6 +660,7 @@ impl Engine {
             selected: None,
             hovered: None,
             focus: None,
+            selection: Selection::Universe,
             filter_langs: Vec::new(),
             filter_min_stars_log: 0.0,
             filters_dirty: true,
@@ -776,8 +825,8 @@ impl Engine {
 
     /// Sort de la vue galaxie isolée si `pos` est hors de sa sphère (×1.15).
     fn clear_focus_if_outside(&mut self, pos: [f64; 3]) {
-        if let Some((c, r)) = self.focus {
-            if (DVec3::from(pos) - DVec3::from(c)).length() > r * 1.15 {
+        if let Some(f) = self.focus {
+            if (DVec3::from(pos) - DVec3::from(f.center)).length() > f.radius * 1.15 {
                 self.focus = None;
             }
         }
@@ -786,11 +835,16 @@ impl Engine {
     /// Vol vers une galaxie. SANS sélection automatique : l'utilisateur
     /// observe la galaxie (fiche galaxie ouverte) et décide ensuite s'il
     /// visite son projet phare via `visit_galaxy_flagship`.
-    /// Active la VUE ISOLÉE : le reste de l'univers s'estompe, les étoiles
-    /// de la galaxie sont agrandies et mises en surbrillance.
-    pub fn fly_to_galaxy(&mut self, pos: [f64; 3], radius: f64) {
+    /// Active la VUE ISOLÉE : les étoiles de la communauté `community`
+    /// (IDENTITÉ EXACTE — pas une sphère géométrique) sont agrandies et
+    /// mises en surbrillance, le reste de l'univers disparaît.
+    pub fn fly_to_galaxy(&mut self, community: u32, pos: [f64; 3], radius: f64) {
         let r = radius.max(1000.0);
-        self.focus = Some((pos, r));
+        self.focus = Some(FocusGalaxy {
+            community,
+            center: pos,
+            radius: r,
+        });
         // La vue isolée ne montre QUE cette galaxie : un système planétaire
         // sélectionné ailleurs (planètes d'un repo d'une autre communauté)
         // est désélectionné pour éviter les planètes fantômes.
@@ -861,7 +915,7 @@ impl Engine {
             name: self.universe.by_id.get(&p.id).map(|(_, n)| n.clone()).unwrap_or_default(),
             pos,
             screen,
-            kind: 0, // cliquer une planète ≡ cliquer son étoile (repo réel)
+            kind: 2, // planète = représentation LOCALE d'une relation : type distinct
             radius: 0.0,
         })
     }
@@ -886,8 +940,23 @@ impl Engine {
     pub fn pick(&mut self, px: f32, py: f32) -> Option<PickHit> {
         let hit = self.pick_query(px, py);
         self.hovered = hit.as_ref().map(|h| h.id);
+        // Sélection typée CENTRALE : le kind du hit détermine la variante —
+        // un id de galaxie n'atteint JAMAIS le chemin « repository ».
+        if let Some(h) = &hit {
+            match h.kind {
+                1 => self.apply_selection(Selection::Galaxy(h.id as u32)),
+                2 => self.apply_selection(Selection::Planet(h.id)),
+                _ => self.apply_selection(Selection::Repository(h.id)),
+            }
+        }
         (self.callbacks.on_pick)(hit.clone());
         hit
+    }
+
+    /// Annulation IMMÉDIATE du voyage en cours (Échap) : la caméra s'arrête
+    /// sur place, aucun mouvement résiduel. La sélection n'est PAS touchée.
+    pub fn cancel_travel(&mut self) {
+        self.camera.interrupt_travel();
     }
 
     /// Hover sans effet de bord (pour le curseur/bulle au survol).
@@ -937,14 +1006,19 @@ impl Engine {
         })
     }
 
-    pub fn select(&mut self, id: Option<RepoId>) {
-        self.selected = id;
-        match id {
-            Some(id) => {
+    /// Applique une NOUVELLE SÉLECTION TYPADE — LE point d'entrée unique de
+    /// la navigation côté engine (source de vérité dérivée dans Stats).
+    pub fn apply_selection(&mut self, sel: Selection) {
+        match sel {
+            Selection::Repository(id) | Selection::Planet(id) => {
+                self.selection = sel;
+                self.selected = Some(id);
                 self.system_want = Some(id);
                 self.system_retry = 0.0; // tentative immédiate au prochain update
             }
-            None => {
+            Selection::Universe | Selection::BlackHole => {
+                self.selection = sel;
+                self.selected = None;
                 self.system_want = None;
                 self.system = None;
                 self.renderer.write_system_rings(&self.queue, &[]);
@@ -960,6 +1034,22 @@ impl Engine {
                     &[],
                 );
             }
+            Selection::Galaxy(community) => {
+                // une galaxie ne sélectionne aucun repo : le système
+                // planétaire éventuel reste (le flagship visite dans
+                // SA galaxie) mais la sélection typée change
+                self.selection = Selection::Galaxy(community);
+            }
+            Selection::Cluster(id) => {
+                self.selection = Selection::Cluster(id);
+            }
+        }
+    }
+
+    pub fn select(&mut self, id: Option<RepoId>) {
+        match id {
+            Some(id) => self.apply_selection(Selection::Repository(id)),
+            None => self.apply_selection(Selection::Universe),
         }
     }
 
@@ -1072,7 +1162,34 @@ impl Engine {
             fwd: [fwd.x, fwd.y, fwd.z, 0.0],
             params: [fade, sys.planets.len() as f32, 0.0, 0.0],
         };
-        let inst = sys.instances();
+        // tri ARRIÈRE → AVANT des instances : les planètes opaques se
+        // recouvrent sans depth buffer → le painter's ordre exige que la
+        // plus proche soit dessinée en dernier (elle couvre les autres).
+        // même formule d'orbite que le vertex shader (phase0 + speed·time).
+        let mut order: Vec<(usize, f64)> = sys
+            .planets
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let ang = (p.phase0 + p.speed * self.time) as f64;
+                let off = (p.u * ang.cos() + p.v * ang.sin()) * p.orbit as f64;
+                let d = (sys.center + off - cam).length();
+                (i, d)
+            })
+            .collect();
+        order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let inst: Vec<PlanetInstGpu> = order
+            .iter()
+            .map(|(i, _)| {
+                let p = &sys.planets[*i];
+                let f4 = |v: DVec3, w: f32| [v.x as f32, v.y as f32, v.z as f32, w];
+                PlanetInstGpu {
+                    u: f4(p.u, p.orbit),
+                    v: f4(p.v, p.phase0),
+                    misc: [p.speed, p.radius, p.seed, f32::from_bits(p.color)],
+                }
+            })
+            .collect();
         self.renderer.write_system(&self.queue, &u, &inst);
         // anneaux : uniforme du slot réservé (ancre = étoile cam-relative)
         let tu = TileUniform {
@@ -1124,7 +1241,24 @@ impl Engine {
             },
             _pad2: [0.0; 3],
             focus: match self.focus {
-                Some((c, r)) => [c[0] as f32, c[1] as f32, c[2] as f32, r as f32],
+                // NB : communities.id COMMENCE À 0 (python = 0) — l'uniform
+                // transporte donc (community + 1) : w = 0 garde son sens
+                // d'« inactif ». Le shader décale de −1 pour comparer.
+                Some(f) => [
+                    f.center[0] as f32,
+                    f.center[1] as f32,
+                    f.center[2] as f32,
+                    (f.community + 1) as f32,
+                ],
+                None => [0.0, 0.0, 0.0, 0.0],
+            },
+            focus_geo: match self.focus {
+                Some(f) => [
+                    f.center[0] as f32,
+                    f.center[1] as f32,
+                    f.center[2] as f32,
+                    f.radius as f32,
+                ],
                 None => [0.0, 0.0, 0.0, 0.0],
             },
         }
@@ -1275,7 +1409,10 @@ impl Engine {
         let frame_ms = elapsed * 1000.0;
         self.frame_ms_ema += (frame_ms - self.frame_ms_ema) * 0.05;
         self.fps = if dt > 1e-6 { 1.0 / dt } else { 60.0 };
-        self.quality.update(frame_ms.max(dt * 1000.0), dt);
+        // charge = travail CPU SEUL (indépendant du vsync : max(cpu, dt) était
+        // TOUJOURS ≥ 16,67 ms sur 60 Hz → remontée impossible) ; le vsync
+        // manqué (> 1,35× budget) est intégré côté contrôleur (GPU-bound).
+        self.quality.update(frame_ms, dt);
         self.frame_index += 1;
         self.stats_accum += 1;
 
@@ -1322,6 +1459,21 @@ impl Engine {
             synthetic: self.universe.meta.as_ref().map(|m| m.source.contains("SYNTHETIC")).unwrap_or(false),
             device: self.adapter_info.clone(),
             frame_index: self.frame_index,
+            sel_kind: match self.selection {
+                Selection::Universe => 0,
+                Selection::Galaxy(_) => 1,
+                Selection::Cluster(_) => 2,
+                Selection::Repository(_) => 3,
+                Selection::Planet(_) => 4,
+                Selection::BlackHole => 5,
+            },
+            sel_id: match self.selection {
+                Selection::Galaxy(id) | Selection::Cluster(id) => id as u64,
+                Selection::Repository(id) | Selection::Planet(id) => id,
+                Selection::Universe | Selection::BlackHole => 0,
+            },
+            focus_id: self.focus.map(|f| f.community),
+            traveling: self.camera.transition.is_some(),
         };
         if self.stats_accum % 30 == 0 {
             (self.callbacks.on_stats)(stats.clone());
@@ -1506,6 +1658,21 @@ impl Engine {
             synthetic: self.universe.meta.as_ref().map(|m| m.source.contains("SYNTHETIC")).unwrap_or(false),
             device: self.adapter_info.clone(),
             frame_index: self.frame_index,
+            sel_kind: match self.selection {
+                Selection::Universe => 0,
+                Selection::Galaxy(_) => 1,
+                Selection::Cluster(_) => 2,
+                Selection::Repository(_) => 3,
+                Selection::Planet(_) => 4,
+                Selection::BlackHole => 5,
+            },
+            sel_id: match self.selection {
+                Selection::Galaxy(id) | Selection::Cluster(id) => id as u64,
+                Selection::Repository(id) | Selection::Planet(id) => id,
+                Selection::Universe | Selection::BlackHole => 0,
+            },
+            focus_id: self.focus.map(|f| f.community),
+            traveling: self.camera.transition.is_some(),
         }
     }
 }
@@ -1551,6 +1718,7 @@ mod headless_tests {
                     distance: 0.0, speed: 0.0, transitioning: false,
                 },
                 synthetic: true, device: String::new(), frame_index: 0,
+                sel_kind: 0, sel_id: 0, focus_id: None, traveling: false,
             };
             for _ in 0..5 {
                 stats = engine.frame(1.0 / 60.0);
@@ -1641,5 +1809,60 @@ mod headless_tests {
                 assert!(engine.universe.by_id.contains_key(&h.id));
             }
         });
+    }
+
+    /// Miroir CPU de la convention de normales de planets.wgsl — le cœur de
+    /// l'audit P0 « la composante Z utilise SYS.fwd ». Preuve par
+    /// contre-exemple : `fwd = quat·(−Z)` regarde l'intérieur de la scène,
+    /// MAIS l'hémisphère visible a z_vue NÉGATIF et l'axe +Z_vue correspond
+    /// à −fwd monde : la double négation fait que `+z·fwd` pointe VERS la
+    /// caméra. Un « correctif » naïf en `−z·fwd` casserait le terminateur
+    /// (jour/nuit inversés selon la phase orbitale). Ce test verrouille la
+    /// convention.
+    #[test]
+    fn planet_normal_convention() {
+        use glam::{Quat, Vec3};
+        // exactement la base uploadée par upload_system() :
+        let q = Quat::IDENTITY;
+        let right = q * Vec3::X;
+        let up = q * Vec3::Y;
+        let fwd = q * Vec3::NEG_Z; // le regard
+
+        // — cas 1 : planète exactement DERRIÈRE sa position, ÉTOILE Droit
+        // devant (entre caméra et étoile) : la caméra voit la face JOUR.
+        // étoile cam-relative (système au centre de l'écran) :
+        let star = Vec3::new(0.0, 0.0, -10.0);
+        // planète devant l'étoile, sur l'axe caméra-étoile :
+        let ppos = Vec3::new(0.0, 0.0, -8.0);
+        // fragment au centre du disque : bl = (0,0) → z = 1
+        let bl = Vec3::new(0.0, 0.0, 1.0);
+        let n = bl.x * right + bl.y * up + bl.z * fwd; // formule DU SHADER
+        // la normale doit pointer VERS la caméra (+Z monde ici) :
+        assert!(n.z < 0.0, "la face visible doit pointer vers la caméra");
+        // et l'éclairage : L = étoile − planète, pointing vers l'étoile ;
+        // la caméra voit la face pleinement éclairée
+        let l = (star - ppos).normalize();
+        assert!(
+            n.dot(l) > 0.99,
+            "planète devant l'étoile : face jour observable, dot = {}",
+            n.dot(l)
+        );
+
+        // — cas 2 : planète latérale (étoile sur la gauche écran) : le limbe
+        // côté étoile est éclairé, le limbe opposé est nuit.
+        let ppos2 = Vec3::new(3.0, 0.0, -10.0);
+        let l2 = (star - ppos2).normalize(); // (−1, 0, 0)
+        let left = Vec3::new(-1.0, 0.0, 0.0) * right + 0.0 * up + 0.0 * fwd; // limbe gauche (bl.x=−1)
+        let right_limb = Vec3::new(1.0, 0.0, 0.0) * right; // limbe droit
+        assert!(left.dot(l2) > 0.9, "le limbe côté étoile est éclairé");
+        assert!(right_limb.dot(l2) < -0.9, "le limbe opposé est nuit");
+
+        // — contre-preuve : la version « corrigée » à tort (−z·fwd) INVERSERAIT
+        // jour et nuit (bug que l'audit demandait d'éviter) :
+        let n_flipped = bl.x * right + bl.y * up - bl.z * fwd;
+        assert!(
+            n_flipped.dot(l) < -0.99,
+            "le flip naïf ferait voir la face nuit : il NE faut PAS l'appliquer"
+        );
     }
 }

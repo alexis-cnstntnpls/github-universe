@@ -131,15 +131,22 @@ const EXPECTED_H_30D: i64 = 720;
 /// par fenêtre. Une fenêtre est « couverte » uniquement si toutes ses heures
 /// y sont présentes — 28 heures dispersées ne couvrent PAS un 7 jours.
 async fn data_coverage(pool: &sqlx::PgPool) -> DataCoverage {
+    // COUVERTURE RÉELLE DEPUIS ingest_hours (audit P1) :
+    // - `status = 'complete'` uniquement : une heure partiellement importée
+    //   (crash, import interrompu) ne compte PAS comme couverte ;
+    // - une heure VIDES mais correctement importée (aucun événement public)
+    //   EST couverte — le décompte sur repo_events_hourly la comptait
+    //   manquante à tort (elle n'y laisse aucune ligne) ;
+    // - une heure marquée `error`/`unavailable` reste exclue des fenêtres.
     let r = sqlx::query(
         r#"SELECT
-             count(DISTINCT hour)::bigint AS h,
+             count(*)::bigint AS h,
              min(hour) AS a,
              max(hour) AS b,
-             count(DISTINCT hour) FILTER (WHERE hour > now() - interval '24 hours')::bigint AS h24,
-             count(DISTINCT hour) FILTER (WHERE hour > now() - interval '7 days')::bigint AS h7,
-             count(DISTINCT hour) FILTER (WHERE hour > now() - interval '30 days')::bigint AS h30
-           FROM repo_events_hourly"#,
+             count(*) FILTER (WHERE hour > now() - interval '24 hours')::bigint AS h24,
+             count(*) FILTER (WHERE hour > now() - interval '7 days')::bigint AS h7,
+             count(*) FILTER (WHERE hour > now() - interval '30 days')::bigint AS h30
+           FROM ingest_hours WHERE status = 'complete'"#,
     )
     .fetch_one(pool)
     .await;
@@ -296,9 +303,14 @@ pub struct GalaxyDetail {
     pub indexed_count: i64,   // repos réellement positionnés (pos non null)
     pub languages: Vec<GalaxyLang>,
     pub top_repos: Vec<GalaxyRepo>,
+    /// projets en croissance « 24 h » — VIDE si la fenêtre 24 h n'est PAS
+    /// effectivement couverte (heures complètes d'archive) : on ne présente
+    /// jamais une croissance mesurée sur une fenêtre trouée (audit P1).
     pub growing: Vec<GalaxyRepo>,
-    /// heures de couverture des événements agrégés (périmètre honnête)
+    /// heures COMPLÈTES réellement ingérées (ingest_hours, status complete)
     pub coverage_hours: i64,
+    /// la fenêtre 24 h est-elle entièrement couverte ?
+    pub covered_24h: bool,
     pub neighbors: Vec<GalaxyNeighbor>,
 }
 
@@ -363,26 +375,27 @@ async fn galaxy_detail(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let growing = sqlx::query(
-        r#"SELECT id, name_with_owner, description, stars, language, pos, stars_gained_24h
-           FROM repos WHERE community_id = $1 AND pos IS NOT NULL
-             AND stars_gained_24h IS NOT NULL AND stars_gained_24h > 0
-           ORDER BY stars_gained_24h DESC NULLS LAST LIMIT 10"#,
-    )
-    .bind(id)
-    .fetch_all(&st.pool)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    // couverture réelle des événements : heures DISTINCTES importées
-    // (périmètre honnête : « activité observée sur N heures », pas « GitHub »)
-    let cov: Option<(i64,)> = sqlx::query_as(
-        "SELECT count(DISTINCT hour)::bigint FROM repo_events_hourly WHERE stars+pushes+forks+prs+issues+releases > 0",
-    )
-    .fetch_one(&st.pool)
-    .await
-    .ok();
-    let hours = cov.map(|(h,)| h).unwrap_or(0);
+    // couverture RÉELLE : heures COMPLÈTES d'ingest_hours (status complete) ;
+    // une heure vide mais correctement importée compte, une heure partielle non.
+    let coverage = data_coverage(&st.pool).await;
+    // Croissance 24 h : ne présente les projets en croissance QUE si la
+    // fenêtre 24 h est réellement couverte — sinon stars_gained_24h ne
+    // mesure qu'un fragment de fenêtre (audit P1).
+    let growing: Vec<GalaxyRepo> = if coverage.covered_24h {
+        let rows = sqlx::query(
+            r#"SELECT id, name_with_owner, description, stars, language, pos, stars_gained_24h
+               FROM repos WHERE community_id = $1 AND pos IS NOT NULL
+                 AND stars_gained_24h IS NOT NULL AND stars_gained_24h > 0
+               ORDER BY stars_gained_24h DESC NULLS LAST LIMIT 10"#,
+        )
+        .bind(id)
+        .fetch_all(&st.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        map_rows(rows)
+    } else {
+        Vec::new() // fenêtre non couverte : pas de « croissance 24 h »
+    };
 
     // voisines : distance euclidienne des centres (vraies positions)
     let center: Vec<f64> = g.get::<Vec<f64>, _>("center");
@@ -427,8 +440,9 @@ async fn galaxy_detail(
             })
             .collect(),
         top_repos: map_rows(top),
-        growing: map_rows(growing),
-        coverage_hours: hours,
+        growing,
+        coverage_hours: coverage.hours_ingested,
+        covered_24h: coverage.covered_24h,
         neighbors,
     }))
 }
@@ -623,7 +637,8 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
     if count > 0 {
         let rows = sqlx::query(
             r#"SELECT id, name_with_owner, pos, size_log, flags, language, stars, activity_score,
-                      COALESCE(stars_gained_7d,0) AS g7
+                      COALESCE(stars_gained_7d,0) AS g7,
+                      COALESCE(community_id, 0) AS cid
                FROM repos
                WHERE pos IS NOT NULL
                  AND pos[1] >= $1 AND pos[1] <= $2
@@ -654,6 +669,7 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
                 let stars_n: i32 = r.get("stars");
                 let act: Option<f64> = r.get("activity_score");
                 let g7: i32 = r.get("g7");
+                let cid: i32 = r.get("cid");
                 let growth = if stars_n > 0 && g7 > 0 {
                     ((g7 as f64 / (stars_n as f64 + 1.0)) * 20.0).ln().max(0.0).min(6.0) as f32
                 } else {
@@ -675,7 +691,9 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
                     lang: lang.as_deref().map(language_id).unwrap_or(0),
                     stars_log: ((stars_n as f64 + 1.0).log10() * 100.0) as u16,
                     flags: flags as u8 | if sampled { FLAG_SAMPLED } else { 0 },
-                    _pad: [0; 7],
+                    // identité de communauté RÉELLE (u16 : cap défensif)
+                    community: (cid.clamp(0, 65535)) as u16,
+                    _pad: [0; 5],
                 };
                 if with_names {
                     names.push(name);
@@ -814,13 +832,20 @@ async fn repo_detail(State(st): State<AppState>, Path(id): Path<u64>) -> Result<
     let gate = |covered: bool, v: Option<i32>| if covered { v.map(|v| v as i64) } else { None };
 
     // Croissance NETTE des stars depuis les snapshots de compteurs GitHub :
-    // signée (peut être négative), requiert 2 observations distinctes dans
-    // la fenêtre de 7 jours.
+    // signée (peut être négative). HONNÊTETÉ (audit P1) : les deux snapshots
+    // utilisés doivent encadrer la fenêtre de manière CRÉDIBLE —
+    // l'observation la plus récente doit être FRAÎCHE (< 25 h, sinon la
+    // mesure porte sur un repo probablement renommé/archivé/spam), et
+    // l'intervalle RÉEL entre les deux observations est renvoyé séparément :
+    // l'interface affiche « sur Xh » au lieu de mentir « sur 7 jours ».
     let snap = sqlx::query(
         r#"SELECT
              (SELECT stars FROM repo_snapshots WHERE repo_id = $1 ORDER BY observed_at DESC LIMIT 1) AS latest,
+             (SELECT observed_at FROM repo_snapshots WHERE repo_id = $1 ORDER BY observed_at DESC LIMIT 1) AS latest_at,
              (SELECT stars FROM repo_snapshots WHERE repo_id = $1 AND observed_at > now() - interval '7 days'
                 ORDER BY observed_at ASC LIMIT 1) AS week_start,
+             (SELECT observed_at FROM repo_snapshots WHERE repo_id = $1 AND observed_at > now() - interval '7 days'
+                ORDER BY observed_at ASC LIMIT 1) AS week_start_at,
              (SELECT count(*)::bigint FROM repo_snapshots WHERE repo_id = $1 AND observed_at > now() - interval '7 days') AS n
            "#,
     )
@@ -829,19 +854,38 @@ async fn repo_detail(State(st): State<AppState>, Path(id): Path<u64>) -> Result<
     .await
     .ok()
     .flatten();
-    let net_growth_7d: Option<i64> = snap.and_then(|s| {
-        let latest: Option<i32> = s.get("latest");
-        let week_start: Option<i32> = s.get("week_start");
-        let n: i64 = s.get("n");
-        if n >= 2 {
-            match (latest, week_start) {
+    // Extraire les données des snapshots UNE FOIS : deux Fetures (croissance
+    // signée + fenêtre réelle) partagent la même observation.
+    let (latest_stars, latest_at, week_start_stars, week_start_at_window, n_snaps) = snap
+        .map(|s| {
+            (
+                s.get::<Option<i32>, _>("latest"),
+                s.get::<Option<chrono::DateTime<chrono::Utc>>, _>("latest_at"),
+                s.get::<Option<i32>, _>("week_start"),
+                s.get::<Option<chrono::DateTime<chrono::Utc>>, _>("week_start_at"),
+                s.get::<i64, _>("n"),
+            )
+        })
+        .unwrap_or((None, None, None, None, 0));
+    let net_growth_7d: Option<i64> = {
+        // fraîcheur de la dernière observation : sinon ce n'est pas une
+        // mesure « sur la fenêtre » mais un relevé mort
+        let fresh = latest_at
+            .map(|t| (chrono::Utc::now() - t).num_hours() <= 25)
+            .unwrap_or(false);
+        if n_snaps >= 2 && fresh {
+            match (latest_stars, week_start_stars) {
                 (Some(a), Some(b)) => Some(a as i64 - b as i64), // SIGNÉ : peut être négatif
                 _ => None,
             }
         } else {
-            None // un seul snapshot : aucune évolution mesurable
+            None // un seul snapshot ou relevé périmé : aucune évolution mesurable
         }
-    });
+    };
+    let net_growth_window_h: Option<i64> = match (latest_at, week_start_at_window) {
+        (Some(a), Some(b)) if a > b => Some((a - b).num_hours()),
+        _ => None,
+    };
 
     Ok(Json(RepoDetail {
         id: id,
@@ -863,7 +907,7 @@ async fn repo_detail(State(st): State<AppState>, Path(id): Path<u64>) -> Result<
         growth_24h: gate(coverage.covered_24h, r.get::<Option<i32>, _>("stars_gained_24h")),
         growth_7d: gate(coverage.covered_7d, r.get::<Option<i32>, _>("stars_gained_7d")),
         growth_30d: gate(coverage.covered_30d, r.get::<Option<i32>, _>("stars_gained_30d")),
-        net_growth_7d,
+        net_growth_7d,        net_growth_window_h,
         data_coverage: coverage,
         activity_score: r.get::<Option<f64>, _>("activity_score").map(|v| v as f32),
         pos,

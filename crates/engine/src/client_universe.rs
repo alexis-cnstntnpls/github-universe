@@ -544,7 +544,8 @@ impl ClientUniverse {
                 flags: s.flags as u32,
                 lang: s.lang as u32,
                 stars_log: s.stars_log as u32,
-                _pad: [0; 2],
+                community: s.community as u32,
+                _pad: 0,
             })
             .collect();
         let aggs: Vec<AggInstGpu> = tile
@@ -735,7 +736,7 @@ impl ClientUniverse {
         height: f32,
         proj_scale: f32,
         star_scale: f32,
-        focus: Option<([f64; 3], f64)>,
+        focus: Option<super::FocusGalaxy>,
     ) -> Option<ScreenPick> {
         let mut best_d2 = PICK_RADIUS_PX * PICK_RADIUS_PX;
         let mut best: Option<(RepoId, [f64; 3], f32, f32)> = None; // id, pos, size bonus, sx
@@ -749,10 +750,10 @@ impl ClientUniverse {
                     tile.anchor[1] + s.pos[1] as f64,
                     tile.anchor[2] + s.pos[2] as f64,
                 ];
-                // vue galaxie isolée : les étoiles masquées au rendu ne sont
-                // pas cliquables (picking et rendu partagent la visibilité)
-                if let Some((fc, fr)) = focus {
-                    if (DVec3::from(world) - DVec3::from(fc)).length() > fr * 1.05 {
+                // ISOLATION PAR IDENTITÉ (même filtre que le rendu et les
+                // labels : rendu/labels/picking partagent la visibilité)
+                if let Some(f) = focus {
+                    if s.community as u32 != f.community {
                         continue;
                     }
                 }
@@ -775,9 +776,10 @@ impl ClientUniverse {
         let mut best_g: Option<(usize, [f64; 3], f32, f32)> = None; // idx, centroid, radius, dist
         let mut best_gd = f32::MAX;
         for (gi, g) in self.galaxies.iter().enumerate() {
-            // vue isolée : les galaxies masquées ne sont pas cliquables
-            if let Some((fc, fr)) = focus {
-                if (DVec3::from(g.centroid) - DVec3::from(fc)).length() > fr * 1.05 {
+            // vue isolée : seules les galaxies de la MÊME identité sont
+            // cliquables (les autres sont masquées au rendu)
+            if let Some(f) = focus {
+                if g.id != f.community {
                     continue;
                 }
             }
@@ -861,7 +863,7 @@ impl ClientUniverse {
         budget: usize,
         proj_scale: f32,
         star_scale: f32,
-        focus: Option<([f64; 3], f64)>,
+        focus: Option<super::FocusGalaxy>,
     ) -> Vec<(RepoId, String, f32, f32, u8)> {
         // vue galaxie isolée : les noms des étoiles sont TOUJOURS présents
         // (l'utilisateur doit lire la galaxie) → seuil beaucoup plus bas.
@@ -877,12 +879,11 @@ impl ClientUniverse {
                 if s.flags & gu_api_sampled_flag() != 0 {
                     continue; // échantillon de forme : pas de label
                 }
-                // dans la sphère isolée ? (les étoiles hors focus sont masquées
-                // au rendu : pas de label non plus)
+                // ISOLATION PAR IDENTITÉ : une étoile appartient à la vue
+                // isolée si et seulement si son community_id RÉEL correspond
+                // (jamais une sphère géométrique — audit P0 navigation).
                 let in_focus = match focus {
-                    Some((fc, fr)) => {
-                        (DVec3::from(world) - DVec3::from(fc)).length() <= fr * 1.05
-                    }
+                    Some(f) => s.community as u32 == f.community,
                     None => false,
                 };
                 if focus.is_some() && !in_focus {
@@ -1110,8 +1111,9 @@ mod tests {
             intensity: 1.0,
             lang: 0,
             stars_log: 0,
+            community: 0,
             flags: 0,
-            _pad: [0; 7],
+            _pad: [0; 5],
         }
     }
 

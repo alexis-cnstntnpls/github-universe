@@ -157,3 +157,39 @@ est désélectionné (pas de planètes fantômes). `focus` est annulé dès qu'u
 (`fly_to_pos`/`fly_to_repo`) cible un point hors de la sphère ×1.15 — le
 retour à l'univers complet est donc automatique depuis la recherche, un
 projet similaire, ou le bouton vue globale.
+
+## Conventions spatiales (audit P0) — à respecter dans TOUT nouveau shader
+
+- `G.view_proj` est SANS TRANSLATION (view = look_at(ZÉRO, regard, Y)) : le
+  pipeline rend des positions CAM-RELATIVES (monde − position caméra),
+  stockées f64 côté CPU, f32 côté GPU.
+- Un objet à position monde ABSOLUE (impostors de galaxies : centres
+  statiques ~1e5..1e6) DOIT être converti : `rel = center − G.cam_pos.xyz`,
+  quad construit autour de `rel`, matrices appliquées à `rel`.
+  (Régression galaxy.wgsl : le quad construit autour du centre absolu était
+  projeté « vu depuis l'origine du monde » — voiles décalés dès que la
+  caméra bougeait. Corrigé + garde derrière-caméra + garde vue par la
+  tranche + phase des bras spiraux clampée comme le layout Rust.)
+- Conversion px → monde à la profondeur d de l'objet : `N px ↔ N·d /
+  proj_scale` (la marge « 10 px » du billboard d'impostor intègre ×d).
+- Normales de billboards sphériques (planets.wgsl) : `SYS.fwd = quat·(−Z)`
+  pointant VERS la scène est CORRECT dans `n = bl.x·right + bl.y·up +
+  z·fwd` (double négation : l'hémisphère visible a z_vue < 0 et +Z_vue →
+  −fwd monde). Voir le test Rust miroir `planet_normal_convention` — ne
+  jamais « corriger » ce signe sans relancer la preuve.
+- Occlusion sans depth buffer : ordre painter's (anneaux → étoiles →
+  halos → planètes opaques), tri des planètes arrière→avant côté CPU,
+  masque « derrière le cœur stellaire » par fragment (planets.wgsl).
+
+## Navigation centralisée + vue isolée par IDENTITÉ (audit P0)
+
+- `Selection` typée côté engine (Universe/Galaxy/Cluster/Repository/
+  Planet/BlackHole) — `apply_selection()` est le point d'entrée unique ;
+  Stats expose sel_kind/sel_id/focus_id(None=globale, 0 = python VALIDE)/
+  traveling. `cancel_travel()` (Échap) : arrêt immédiat sur place.
+- La vue galaxie isolée filtre par `community_id` RÉEL transporté jusqu'au
+  GPU (WireStar.community u16, wire VERSION 2, StarInst.community u32,
+  uniform `focus.w = community + 1` car les ids commencent à 0) ;
+  les couches décoratives sans identité (agrégats, liens, voile, trou
+  noir) utilisent la sphère `focus_geo` (centre + rayon).
+- Rendu, labels et picking partagent le MÊME filtre de visibilité.
