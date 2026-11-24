@@ -1,0 +1,14 @@
+<!doctype html><html><body><script type="module">
+const post = (o) => fetch('/__autotest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(o) }).catch(()=>{});
+try {
+  const mod = await import('/pkg/gu_wasm_app.js');
+  await mod.default();
+  post({ step: 'probe-loaded' });
+  const hasGpu = typeof navigator.gpu;
+  const r = await Promise.race([mod.UniverseApp.checkWebGPU(), new Promise((res) => setTimeout(() => res('TIMEOUT-8s'), 8000))]);
+  post({ probe: { hasGpu, result: r === 'TIMEOUT-8s' ? 'TIMEOUT-8s' : r } });
+  // test brut navigateur
+  const ad = await Promise.race([navigator.gpu?.requestAdapter?.() ?? Promise.resolve('no-gpu'), new Promise((res) => setTimeout(() => res('RAW-TIMEOUT'), 8000))]);
+  post({ rawAdapter: ad === 'RAW-TIMEOUT' ? 'RAW-TIMEOUT' : (ad ? 'OK' : 'null') });
+} catch (e) { post({ probeError: String(e) }); }
+</script></body></html>

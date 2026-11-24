@@ -1,0 +1,647 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { gu } from './gu';
+import { api } from './api';
+import type { GlobalStats, GpuInfo, LabelHit, PickHit, Stats, UniverseMeta } from './types';
+import Home from './ui/Home';
+import Hud from './ui/Hud';
+import RepoPanel from './ui/RepoPanel';
+import Labels from './ui/Labels';
+
+type Phase = 'checking' | 'no-webgpu' | 'home' | 'explore';
+
+export default function App() {
+  const [phase, setPhase] = useState<Phase>('checking');
+  const [gpuInfo, setGpuInfo] = useState<GpuInfo | null>(null);
+  const [loadMsg, setLoadMsg] = useState('Initialisation du moteur Rust/WebGPU…');
+  const [stats, setStats] = useState<GlobalStats | null>(null);
+  const [meta, setMeta] = useState<UniverseMeta | null>(null);
+  const [engineStats, setEngineStats] = useState<Stats | null>(null);
+  const [labels, setLabels] = useState<LabelHit[]>([]);
+  const [picked, setPicked] = useState<PickHit | null>(null);
+  const [hover, setHover] = useState<{ hit: PickHit | null; x: number; y: number }>({ hit: null, x: 0, y: 0 });
+  const [selectedRepo, setSelectedRepo] = useState<string | number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [deviceLost, setDeviceLost] = useState<string | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const dragRef = useRef<{ x: number; y: number; button: number; moved: boolean } | null>(null);
+
+  // ---- mode autotest headless (E2E) ----
+  useEffect(() => {
+    if (!location.search.includes('shot=1')) return;
+    void (async () => {
+      try {
+        const mod = await gu.init();
+        (window as any).guCallbacks = {
+          onRegionRequest: () => {}, onStats: () => {}, onPick: () => {}, onLabels: () => {},
+          onError: (m: string) => console.error('engine error', m),
+          onDeviceLost: (m: string) => console.error('device lost', m), onReady: () => {},
+        };
+        const app = await mod.UniverseApp.createApp('scene', JSON.stringify({ bloom: true }));
+        app.loadSynthetic(30000, 7n);
+        app.start();
+        document.title = 'SHOT READY';
+      } catch (e) { document.title = `SHOT ERROR ${e}`; }
+    })();
+  }, []);
+
+  useEffect(() => {
+    if (!location.search.includes('autotest=1')) return;
+    void (async () => {
+      const log = (m: string) => {
+        document.title = `AUTOTEST ${m}`;
+        void fetch('/__autotest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ step: m }) }).catch(() => {});
+      };
+      try {
+        log('init');
+        const mod = await gu.init();
+        const canvas = document.getElementById('scene') as HTMLCanvasElement;
+        canvas.width = 640;
+        canvas.height = 360;
+        (window as any).guCallbacks = {
+          onRegionRequest: () => {},
+          onStats: () => {},
+          onPick: () => {},
+          onLabels: () => {},
+          onError: (m: string) => console.error('engine error', m),
+          onDeviceLost: (m: string) => console.error('device lost', m),
+          onReady: () => {},
+        };
+        const app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: 640, height: 360, bloom: true, debug_offscreen: true }));
+        gu.app = app;
+        log('synthetic');
+        app.loadSynthetic(30000, 7n);
+        let last: Stats | null = null;
+        for (let i = 0; i < 150; i++) {
+          // petite trajectoire de caméra pour exercise le streaming/LOD
+          if (i === 30) app.flyToPos(0, 0, 0, 50000);
+          if (i === 90) app.setMode('free');
+          if (i === 100) app.setKey('KeyW', true);
+          last = app.frameManual(1 / 60);
+        }
+        app.setKey('KeyW', false);
+        const stats = app.stats();
+        log('readback');
+        // bisect: clear uni puis readback
+        app.debugClear(0.5, 0.2, 0.8, 1.0);
+        const pxClear: Uint8Array | undefined = await app.readPixelsAsync();
+        let clearStats: unknown = null;
+        if (pxClear) {
+          let s0 = 0;
+          for (let i = 0; i < pxClear.length; i += 4) s0 += pxClear[i] + pxClear[i + 1] + pxClear[i + 2];
+          clearStats = { mean: s0 / (pxClear.length / 4) / 3, first: [pxClear[0], pxClear[1], pxClear[2], pxClear[3]] };
+        }
+        app.frameManual(1 / 60);
+        const px: Uint8Array | undefined = await app.readPixelsAsync();
+        // bisect stage 1 : fond seul vers la cible
+        app.setDebugStage(1);
+        app.frameManual(1 / 60);
+        const pxBg: Uint8Array | undefined = await app.readPixelsAsync();
+        let bgStats: unknown = null;
+        if (pxBg) {
+          let l2 = 0, s2 = 0;
+          for (let i = 0; i < pxBg.length; i += 4) { const l = pxBg[i] + pxBg[i + 1] + pxBg[i + 2]; if (l > 24) l2++; s2 += l; }
+          bgStats = { luminous_ratio: l2 / (pxBg.length / 4), mean: s2 / (pxBg.length / 4) / 3 };
+        }
+        // stages fins : 4=bg seul, 5=+stars, 6=+aggs, 8=+links, 12=+halos (masque)
+        const stageRes: Record<string, unknown> = {};
+        for (const st of [4, 9, 8]) {
+          app.setDebugStage(st);
+          app.frameManual(1 / 60);
+          const pxS: Uint8Array | undefined = await app.readPixelsAsync();
+          if (pxS) { let l=0,sm=0; for (let i=0;i<pxS.length;i+=4){const v=pxS[i]+pxS[i+1]+pxS[i+2]; if(v>24)l++; sm+=v;} stageRes['stage'+st]={luminous_ratio:+(l/(pxS.length/4)).toFixed(4), mean:+(sm/(pxS.length/4)/3).toFixed(2)}; }
+        }
+        // stage 2 : scène complète sans bloom
+        app.setDebugStage(2);
+        app.frameManual(1 / 60);
+        const pxS2: Uint8Array | undefined = await app.readPixelsAsync();
+        let s2Stats: unknown = null;
+        if (pxS2) { let l=0,sm=0; for (let i=0;i<pxS2.length;i+=4){const v=pxS2[i]+pxS2[i+1]+pxS2[i+2]; if(v>24)l++; sm+=v;} s2Stats={luminous_ratio:l/(pxS2.length/4), mean:sm/(pxS2.length/4)/3}; }
+        // stage 3 : clear scene rouge -> composite
+        app.setDebugStage(3);
+        app.frameManual(1 / 60);
+        const pxS3: Uint8Array | undefined = await app.readPixelsAsync();
+        let s3Stats: unknown = null;
+        if (pxS3) { let l=0,sm=0; for (let i=0;i<pxS3.length;i+=4){const v=pxS3[i]+pxS3[i+1]+pxS3[i+2]; if(v>24)l++; sm+=v;} s3Stats={luminous_ratio:l/(pxS3.length/4), mean:sm/(pxS3.length/4)/3, first:[pxS3[0],pxS3[1],pxS3[2]]}; }
+        app.setDebugStage(0);
+        let pixels: unknown = null;
+        if (px) {
+          const w = 640, h = 360;
+          let luminous = 0, sum = 0, max = 0;
+          for (let i = 0; i < px.length; i += 4) {
+            const l = px[i] + px[i + 1] + px[i + 2];
+            if (l > 24) luminous++;
+            sum += l;
+            if (l > max) max = l;
+          }
+          pixels = { total: w * h, luminous, luminous_ratio: luminous / (w * h), mean_luma: sum / (w * h) / 3, max_luma: max / 3, width: w, height: h };
+        }
+        const r = await fetch('/__autotest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ stats, lastFrame: last, pixels, clearStats, bgStats, s2Stats, s3Stats, stageRes, deviceLost: app.isDeviceLost(), gpuErrors: app.takeGpuErrors() }),
+        });
+        log(r.ok ? 'DONE' : 'POST-FAILED');
+        document.title = r.ok ? 'AUTOTEST DONE' : 'AUTOTEST POST-FAILED';
+      } catch (e) {
+        document.title = `AUTOTEST ERROR ${String(e)}`;
+        console.error(e);
+        try {
+          await fetch('/__autotest', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ error: String(e) }),
+          });
+        } catch {}
+      }
+    })();
+  }, []);
+
+  // ---- mode E2E données réelles : stream des régions depuis /api ----
+  useEffect(() => {
+    if (!location.search.includes('e2e=real')) return;
+    void (async () => {
+      const log = (m: string) => {
+        document.title = `E2E ${m}`;
+        void fetch('/__autotest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ step: m }) }).catch(() => {});
+      };
+      try {
+        log('init');
+        const mod = await gu.init();
+        const canvas = document.getElementById('scene') as HTMLCanvasElement;
+        canvas.width = 640;
+        canvas.height = 360;
+        let regionRequests = 0;
+        let regionsIngested = 0;
+        let regionBytes = 0;
+        const inflight = new Set<string>();
+        (window as any).guCallbacks = {
+          onRegionRequest: (depth: number, code: number | string) => {
+            const key = `${depth}:${code.toString()}`;
+            if (inflight.has(key)) return;
+            inflight.add(key);
+            regionRequests++;
+            void fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(code.toString())}`)
+              .then(async (r) => {
+                if (r.ok) {
+                  const buf = await r.arrayBuffer();
+                  if (buf.byteLength > 64) {
+                    app.ingestRegion(new Uint8Array(buf));
+                    regionsIngested++;
+                    regionBytes += buf.byteLength;
+                  }
+                }
+              })
+              .catch(() => {})
+              .finally(() => inflight.delete(key));
+          },
+          onStats: () => {},
+          onPick: () => {},
+          onLabels: () => {},
+          onError: (m: string) => console.error('engine error', m),
+          onDeviceLost: (m: string) => console.error('device lost', m),
+          onReady: () => {},
+        };
+        const app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: 640, height: 360, bloom: true, debug_offscreen: true }));
+        gu.app = app;
+        log('meta');
+        const [metaR, galR] = await Promise.all([fetch('/api/meta'), fetch('/api/galaxies')]);
+        const meta = await metaR.json();
+        const galaxies = await galR.json();
+        app.ingestMeta(JSON.stringify({ meta, galaxies }));
+        log('frames');
+        // trajectoire : on plonge vers la première galaxie pour forcer le streaming de tuiles profondes
+        const g0 = galaxies[0];
+        let last: Stats | null = null;
+        for (let i = 0; i < 60; i++) {
+          if (i === 10 && g0) app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius * 0.6);
+          if (i === 40) app.setMode('free');
+          last = app.frameManual(1 / 60);
+          if (i % 10 === 9) await new Promise((r) => setTimeout(r, 120)); // laisse les fetchs de tuiles aboutir
+        }
+        for (let i = 0; i < 60; i++) {
+          last = app.frameManual(1 / 60);
+          if (i % 10 === 9) await new Promise((r) => setTimeout(r, 120));
+        }
+        await new Promise((r) => setTimeout(r, 500));
+        for (let i = 0; i < 30; i++) last = app.frameManual(1 / 60);
+        const stats = app.stats();
+        log('readback');
+        app.setDebugStage(0);
+        app.frameManual(1 / 60);
+        const px: Uint8Array | undefined = await app.readPixelsAsync();
+        let pixels: unknown = null;
+        if (px) {
+          const w = 640, h = 360;
+          let luminous = 0, sum = 0, max = 0;
+          for (let i = 0; i < px.length; i += 4) {
+            const l = px[i] + px[i + 1] + px[i + 2];
+            if (l > 24) luminous++;
+            sum += l;
+            if (l > max) max = l;
+          }
+          pixels = { total: w * h, luminous, luminous_ratio: luminous / (w * h), mean_luma: sum / (w * h) / 3, max_luma: max / 3 };
+        }
+        const r = await fetch('/__autotest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            stats,
+            lastFrame: last,
+            pixels,
+            meta: { total_repos: meta.total_repos, total_stars: meta.total_stars, total_galaxies: meta.total_galaxies, source: meta.source },
+            galaxyTarget: g0 ? { label: g0.label, count: g0.count } : null,
+            regionRequests,
+            regionsIngested,
+            regionBytes,
+            labels: app.labels(),
+            deviceLost: app.isDeviceLost(),
+            gpuErrors: app.takeGpuErrors(),
+          }),
+        });
+        log(r.ok ? 'DONE' : 'POST-FAILED');
+        document.title = r.ok ? 'E2E DONE' : 'E2E POST-FAILED';
+      } catch (e) {
+        document.title = `E2E ERROR ${String(e)}`;
+        console.error(e);
+        try {
+          await fetch('/__autotest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: String(e) }) });
+        } catch {}
+      }
+    })();
+  }, []);
+
+  // ---- mode E2E screenshots : dump PNG du readback GPU à plusieurs distances ----
+  useEffect(() => {
+    if (!location.search.includes('e2e=shots')) return;
+    void (async () => {
+      const post = (o: unknown) =>
+        fetch('/__autotest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(o) }).catch(() => {});
+      try {
+        const mod = await gu.init();
+        const canvas = document.getElementById('scene') as HTMLCanvasElement;
+        const W = 1280, H = 720;
+        canvas.width = W;
+        canvas.height = H;
+        // create() dimensionne le moteur sur la bbox CSS du canvas
+        canvas.style.width = `${W}px`;
+        canvas.style.height = `${H}px`;
+        const inflight = new Set<string>();
+        let app: any;
+        (window as any).guCallbacks = {
+          onRegionRequest: (depth: number, code: number | string) => {
+            const key = `${depth}:${code.toString()}`;
+            if (inflight.has(key)) return;
+            inflight.add(key);
+            void fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(code.toString())}`)
+              .then(async (r) => {
+                if (r.ok) {
+                  const buf = await r.arrayBuffer();
+                  if (buf.byteLength > 64 && app) app.ingestRegion(new Uint8Array(buf));
+                }
+              })
+              .catch(() => {})
+              .finally(() => inflight.delete(key));
+          },
+          onStats: () => {}, onPick: () => {}, onLabels: () => {},
+          onError: (m: string) => console.error('engine error', m),
+          onDeviceLost: (m: string) => console.error('device lost', m),
+          onReady: () => {},
+        };
+        app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: W, height: H, bloom: true, debug_offscreen: true }));
+        gu.app = app;
+        const [metaR, galR] = await Promise.all([fetch('/api/meta'), fetch('/api/galaxies')]);
+        const meta = await metaR.json();
+        const galaxies = await galR.json();
+        app.ingestMeta(JSON.stringify({ meta, galaxies }));
+
+        const snap = async (name: string) => {
+          app.setDebugStage(0);
+          app.frameManual(1 / 60);
+          await new Promise((r) => setTimeout(r, 60));
+          const px: Uint8Array | undefined = await app.readPixelsAsync();
+          if (!px) return;
+          // BGRA -> RGBA -> PNG via canvas 2D
+          const c = document.createElement('canvas');
+          c.width = W; c.height = H;
+          const ctx = c.getContext('2d')!;
+          const img = ctx.createImageData(W, H);
+          for (let i = 0, j = 0; i < px.length; i += 4, j += 4) {
+            img.data[j] = px[i + 2]; img.data[j + 1] = px[i + 1]; img.data[j + 2] = px[i]; img.data[j + 3] = 255;
+          }
+          ctx.putImageData(img, 0, 0);
+          ctx.putImageData(img, 0, 0);
+          const dataUrl: string = c.toDataURL('image/png');
+          await post({ shot: name, png: dataUrl.split(',')[1], stats: app.stats(), labels: app.labels().slice(0, 20) });
+        };
+        const runFrames = async (n: number) => {
+          for (let i = 0; i < n; i++) {
+            app.frameManual(1 / 60);
+            if (i % 12 === 11) await new Promise((r) => setTimeout(r, 150));
+          }
+          await new Promise((r) => setTimeout(r, 400));
+          for (let i = 0; i < 20; i++) app.frameManual(1 / 60);
+        };
+
+        // 1. vue atlas initiale (ce que voit l'utilisateur au chargement)
+        await runFrames(60);
+        await snap('01-atlas-initial');
+        // 2. zoom sur la galaxie la plus peuplée
+        const g0 = [...galaxies].sort((a: any, b: any) => b.count - a.count)[0];
+        app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius * 0.8);
+        await runFrames(90);
+        await snap('02-galaxy');
+        // 3. plus près
+        app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius * 0.15);
+        await runFrames(90);
+        await snap('03-cluster');
+        // 4. au niveau des étoiles
+        app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], 15000);
+        await runFrames(90);
+        await snap('04-stars');
+        // 5. très proche d'une étoile connue (react)
+        const sr = await fetch('/api/search?q=react&limit=1').then((r) => r.json());
+        const hit = sr.hits?.[0];
+        if (hit) {
+          app.flyToPos(hit.pos[0], hit.pos[1], hit.pos[2], 4000);
+          await runFrames(90);
+          await snap('05-react-close');
+        }
+        // 6. système planétaire : « clic galaxie » → vol + étoile amiral →
+        //    les relations réelles du repo phare deviennent des planètes
+        const g1 = [...galaxies].sort((a: any, b: any) => b.count - a.count)[1];
+        app.flyToGalaxy(g1.centroid[0], g1.centroid[1], g1.centroid[2], g1.radius);
+        await runFrames(200);
+        await runFrames(180);
+        await snap('06-planets');
+        // 7. une seconde plus tard : les orbites sont animées (les planètes bougent)
+        await runFrames(60);
+        await snap('07-planets-later');
+        await post({ step: 'shots-done' });
+        document.title = 'SHOTS DONE';
+      } catch (e) {
+        document.title = `SHOTS ERROR ${String(e)}`;
+        await post({ error: String(e) });
+      }
+    })();
+  }, []);
+
+  // ---- vérification WebGPU au démarrage ----
+  useEffect(() => {
+    if (location.search.includes('autotest=1') || location.search.includes('e2e=real') || location.search.includes('e2e=shots')) return;
+    void (async () => {
+      try {
+        const info = await gu.checkWebGPU();
+        if (info && info.supported) {
+          setGpuInfo(info as GpuInfo);
+          setPhase('home');
+          void api.stats().then(setStats);
+          void api.meta().then(setMeta);
+        } else {
+          setGpuInfo({ supported: false });
+          setPhase('no-webgpu');
+        }
+      } catch (e) {
+        setGpuInfo({ supported: false });
+        setPhase('no-webgpu');
+      }
+    })();
+  }, []);
+
+  // ---- entrée dans l'exploration ----
+  const enter = useCallback(async () => {
+    setPhase('explore');
+    setLoadMsg('Démarrage du moteur…');
+    try {
+      const canvas = canvasRef.current!;
+      const auto = location.search.includes('autoenter=1');
+      await gu.createApp('scene', { bloom: true, auto_quality: true, ...(auto ? { debug_offscreen: true } : {}) });
+      gu.onStats(setEngineStats);
+      gu.onLabels(setLabels);
+      gu.onPick((h) => {
+        setPicked(h);
+        if (h) {
+          setSelectedRepo(h.id);
+          gu.select(BigInt(h.id));
+        } else {
+          gu.select(null);
+        }
+      });
+      gu.onError((m) => setError(m));
+      gu.onDeviceLost((m) => setDeviceLost(m));
+      setLoadMsg('Chargement de l’univers…');
+      // Métadonnées + galaxies réelles : pack {meta, galaxies} pour le moteur.
+      const [m, g] = await Promise.all([api.meta(), api.galaxies()]);
+      if (m) {
+        setMeta(m);
+        gu.ingestMetaSafe({ meta: m, galaxies: g ?? [] });
+      }
+      gu.start();
+    } catch (e) {
+      setError(String(e));
+    }
+  }, []);
+
+  // ---- autoenter (E2E UI complète : home -> explore -> RAF -> données réelles) ----
+  useEffect(() => {
+    if (phase === 'home' && location.search.includes('autoenter=1')) void enter();
+  }, [phase, enter]);
+
+  useEffect(() => {
+    if (phase !== 'explore' || !location.search.includes('autoenter=1')) return;
+    const t = setTimeout(async () => {
+      try {
+        await new Promise((r) => setTimeout(r, 6000)); // laisse la RAF tourner + streamer
+        const stats = gu.stats();
+        gu.app?.setDebugStage?.(0);
+        const px: Uint8Array | undefined = await gu.app?.readPixelsAsync?.();
+        let pixels: unknown = null;
+        if (px) {
+          const c = document.getElementById('scene') as HTMLCanvasElement;
+          const w = c.width, h = c.height;
+          let luminous = 0, sum = 0, max = 0;
+          for (let i = 0; i < px.length; i += 4) {
+            const l = px[i] + px[i + 1] + px[i + 2];
+            if (l > 24) luminous++;
+            sum += l;
+            if (l > max) max = l;
+          }
+          pixels = { total: w * h, luminous, luminous_ratio: luminous / (w * h), mean_luma: sum / (w * h) / 3, max_luma: max / 3, w, h };
+        }
+        const r = await fetch('/__autotest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uiE2E: true, stats, pixels,
+            labels: gu.labels().slice(0, 10),
+            labelCount: gu.labels().length,
+            meta: gu.meta(),
+            deviceLost: gu.isDeviceLost(),
+            gpuErrors: gu.app?.takeGpuErrors?.() ?? [],
+          }),
+        });
+        document.title = r.ok ? 'UIE2E DONE' : 'UIE2E POST-FAILED';
+      } catch (e) {
+        document.title = `UIE2E ERROR ${String(e)}`;
+        try { await fetch('/__autotest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ error: String(e) }) }); } catch {}
+      }
+    }, 1200);
+    return () => clearTimeout(t);
+  }, [phase]);
+
+  // ---- événements canvas ----
+  useEffect(() => {
+    if (phase !== 'explore') return;
+    const canvas = canvasRef.current!;
+    const dpr = () => canvas.width / canvas.getBoundingClientRect().width;
+
+    const onDown = (e: MouseEvent) => {
+      dragRef.current = { x: e.clientX, y: e.clientY, button: e.button, moved: false };
+    };
+    const onMove = (e: MouseEvent) => {
+      const d = dragRef.current;
+      if (d) {
+        const dx = e.clientX - d.x;
+        const dy = e.clientY - d.y;
+        if (Math.abs(dx) + Math.abs(dy) > 3) d.moved = true;
+        if (d.moved) {
+          if (d.button === 2 || d.button === 1) gu.panDelta(dx, dy);
+          else gu.lookDelta(dx, dy);
+        }
+        d.x = e.clientX;
+        d.y = e.clientY;
+      } else {
+        // hover : bulle de nom + curseur main (comme la référence)
+        const now = performance.now();
+        if (now - (onMove as any)._lastHover < 50) return;
+        (onMove as any)._lastHover = now;
+        const r = canvas.getBoundingClientRect();
+        const dpr = canvas.width / r.width;
+        const hit = gu.hover((e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr);
+        canvas.style.cursor = hit ? 'pointer' : 'default';
+        setHover({ hit: hit ?? null, x: e.clientX - r.left, y: e.clientY - r.top });
+      }
+    };
+    const onUp = (e: MouseEvent) => {
+      const d = dragRef.current;
+      dragRef.current = null;
+      if (d && !d.moved && d.button === 0) {
+        const r = canvas.getBoundingClientRect();
+        const x = (e.clientX - r.left) * dpr();
+        const y = (e.clientY - r.top) * dpr();
+        const hit = gu.pick(x, y);
+        if (hit && (hit as PickHit).kind === 1) {
+          // galaxie : vol cinématique + sélection auto de son étoile amiral
+          // (le mini-système solaire du repo phare apparaît à l'arrivée)
+          const g = hit as PickHit;
+          gu.flyToGalaxy(g.pos[0], g.pos[1], g.pos[2], g.radius);
+          setSelectedRepo(null);
+        } else if (hit) {
+          // étoile (repo) : ouvre SON système solaire — vol cinématique,
+          // planètes = relations réelles, fiche du repo sur le côté
+          setSelectedRepo((hit as PickHit).id);
+          gu.flyToRepo(BigInt((hit as PickHit).id));
+        } else {
+          setSelectedRepo(null);
+          gu.select(null);
+        }
+      }
+    };
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      gu.wheel(e.deltaY);
+    };
+    const onCtx = (e: MouseEvent) => e.preventDefault();
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+      gu.setKey(e.code, e.type === 'keydown');
+      if (e.code === 'Tab') e.preventDefault();
+    };
+    canvas.addEventListener('mousedown', onDown);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('contextmenu', onCtx);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('keyup', onKey);
+    (onMove as any)._lastHover = 0;
+    const ro = new ResizeObserver(() => {
+      const r = canvas.getBoundingClientRect();
+      const d = Math.min(2, window.devicePixelRatio || 1);
+      const w = Math.max(1, Math.round(r.width * d));
+      const h = Math.max(1, Math.round(r.height * d));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+        gu.resize(w, h);
+      }
+    });
+    ro.observe(canvas);
+    return () => {
+      canvas.removeEventListener('mousedown', onDown);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('contextmenu', onCtx);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onKey);
+      ro.disconnect();
+    };
+  }, [phase]);
+
+  if (location.search.includes('autotest=1') || location.search.includes('e2e=real') || location.search.includes('e2e=shots')) {
+    return <canvas id="scene" width={640} height={360} style={{ position: 'fixed', left: 0, top: 0, width: 640, height: 360 }} />;
+  }
+  if (location.search.includes('shot=1')) {
+    return <canvas id="scene" style={{ position: 'fixed', inset: 0, width: '100vw', height: '100vh' }} />;
+  }
+
+  if (phase === 'checking') {
+    return <Home gpuInfo={null} loading={true} loadMsg={loadMsg} stats={null} onEnter={() => {}} />;
+  }
+  if (phase === 'no-webgpu') {
+    return (
+      <div className="home">
+        <div className="home-card">
+          <h1 className="logo">GitHub&nbsp;Universe</h1>
+          <p className="warn">
+            WebGPU n'est pas disponible dans ce navigateur.
+            <br />
+            GitHub Universe requiert un navigateur récent avec WebGPU actif (Chrome/Edge 113+, Firefox 141+,
+            Safari 26+).
+          </p>
+          {gpuInfo && !gpuInfo.supported && <p className="dim">navigator.gpu est absent ou a refusé l'adaptateur.</p>}
+        </div>
+      </div>
+    );
+  }
+  if (phase === 'home') {
+    return <Home gpuInfo={gpuInfo} loading={false} loadMsg={loadMsg} stats={stats} meta={meta} onEnter={enter} />;
+  }
+
+  return (
+    <div className="explore">
+      <canvas id="scene" ref={canvasRef} />
+      <Labels labels={labels} />
+      <Hud
+        stats={engineStats}
+        meta={meta}
+        deviceLost={deviceLost}
+        error={error}
+        onCloseRepo={() => {
+          setSelectedRepo(null);
+          gu.select(null);
+        }}
+      />
+      {hover.hit && (
+        <div
+          className={hover.hit.kind === 1 ? 'hover-tip galaxy-tip' : 'hover-tip'}
+          style={{ left: hover.x + 14, top: hover.y + 10 }}
+        >
+          {hover.hit.name || `repository #${String(hover.hit.id)}`}
+          {hover.hit.kind === 1 && <span className="tip-sub"> · cliquer pour voyager</span>}
+        </div>
+      )}
+      {selectedRepo !== null && <RepoPanel repoId={selectedRepo} onClose={() => setSelectedRepo(null)} />}
+    </div>
+  );
+}

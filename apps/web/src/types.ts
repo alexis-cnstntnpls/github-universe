@@ -1,0 +1,168 @@
+// Types échangés avec le moteur wasm et l'API REST.
+// Correspondent exactement à la sérialisation serde de gu-data-model
+// (vérifiés contre le backend réel).
+
+export interface GpuInfo {
+  supported: boolean;
+  vendor?: string;
+  architecture?: string;
+  device?: string;
+  description?: string;
+}
+
+export interface CameraInfoJson {
+  mode: 'atlas' | 'free';
+  pos: [number, number, number];
+  target: [number, number, number];
+  distance: number;
+  speed: number;
+  transitioning: boolean;
+}
+
+/** Stats du moteur (wasm) — propriétés réelles mesurées frame par frame. */
+export interface Stats {
+  fps: number;
+  frame_ms: number;
+  draw_calls: number;
+  star_instances: number;
+  agg_instances: number;
+  tiles_loaded: number;
+  tiles_requested: number;
+  quality: number;
+  render_scale: number;
+  mode: string;
+  camera: CameraInfoJson;
+  synthetic: boolean;
+  device: string;
+  frame_index: number;
+}
+
+export interface PickHit {
+  id: number | string; // u64 -> BigInt côté JS
+  name: string;
+  pos: [number, number, number];
+  screen: [number, number];
+  /** 0 = étoile (repo), 1 = galaxie (communauté) */
+  kind: number;
+  /** rayon monde utile pour les galaxies, 0 sinon */
+  radius: number;
+}
+
+export interface LabelHit {
+  id: number | string;
+  name: string;
+  x: number;
+  y: number;
+  /** 0 = étoile (repo), 1 = galaxie (communauté) */
+  kind: number;
+}
+
+// ---- API REST (gu-data-model) ----
+
+export interface UniverseMeta {
+  format_version: number;
+  generated_at: string;
+  data_freshness: string;
+  total_repos: number;
+  total_stars: number;
+  total_galaxies: number;
+  total_clusters: number;
+  events_window: string;
+  source: string;
+  universe_half_extent: number;
+  octree_max_depth: number;
+}
+
+export interface LangCount {
+  language: string;
+  count: number;
+  stars: number;
+}
+
+/** /api/languages — id = language_id() (FNV-1a) utilisé par le filtre moteur. */
+export interface LangInfo {
+  id: number;
+  name: string;
+  color: [number, number, number];
+  count: number;
+  stars: number;
+}
+
+export interface GalaxyInfo {
+  id: number;
+  label: string;
+  keywords: string[];
+  color: [number, number, number];
+  centroid: [number, number, number];
+  radius: number;
+  count: number;
+  shape: 'spiral' | 'elliptical' | 'irregular' | 'ring' | 'cloud' | string;
+  activity: number;
+}
+
+export interface SearchHit {
+  id: number | string;
+  name: string; // owner/repo
+  description: string | null;
+  stars: number;
+  language: string | null;
+  pos: [number, number, number];
+  score: number;
+}
+
+export interface GlobalStats {
+  repos_indexed: number;
+  events_processed: number;
+  stars_total: number;
+  top_languages: LangCount[];
+  fastest_growing_7d: SearchHit[];
+  most_active_24h: SearchHit[];
+  newest_galaxies: GalaxyInfo[];
+}
+
+export interface SimilarRepo {
+  id: number | string;
+  name: string;
+  stars: number;
+  language: string | null;
+  score: number;
+  pos: [number, number, number];
+}
+
+export interface RepoRelation {
+  id: number | string;
+  name: string;
+  kind: string;
+  weight: number;
+  pos: [number, number, number];
+}
+
+export interface RepoDetail {
+  id: number | string;
+  name: string;
+  description: string | null;
+  owner: string;
+  owner_avatar: string | null;
+  language: string | null;
+  stars: number;
+  forks: number;
+  open_issues: number;
+  watchers: number;
+  created_at: string | null;
+  last_push_at: string | null;
+  updated_at: string | null;
+  topics: string[];
+  homepage: string | null;
+  license: string | null;
+  growth_24h: number | null;
+  growth_7d: number | null;
+  growth_30d: number | null;
+  activity_score: number | null;
+  pos: [number, number, number];
+  community: number | null;
+  cluster: number | null;
+  similar: SimilarRepo[];
+  relations: RepoRelation[];
+  readme_excerpt: string | null;
+  html_url: string;
+}

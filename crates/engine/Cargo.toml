@@ -1,0 +1,33 @@
+[package]
+name = "gu-engine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Moteur de rendu wgpu: device, boucle, culling, LOD, streaming, picking, profiling (natif + wasm)"
+
+[dependencies]
+wgpu.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+gu-data-model.workspace = true
+gu-spatial.workspace = true
+gu-camera.workspace = true
+gu-renderer.workspace = true
+web-time.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { workspace = true, features = ["HtmlCanvasElement", "Window"] }
+js-sys.workspace = true
+wasm-bindgen-futures.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+naga.workspace = true
+pollster.workspace = true
