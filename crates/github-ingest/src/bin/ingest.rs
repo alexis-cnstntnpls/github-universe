@@ -66,6 +66,13 @@ async fn main() -> Result<()> {
         .connect(&cli.database_url)
         .await
         .context("connexion PostgreSQL")?;
+    // Migrations auto-appliquées avant TOUTE commande (idempotent) : une
+    // base issue d'un déploiement précédent se met à jour toute seule.
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .context("migrations SQL (dossier migrations/)")?;
+    tracing::info!("base à jour (migrations appliquées)");
 
     match cli.cmd {
         Cmd::Gharchive { from, to } => {

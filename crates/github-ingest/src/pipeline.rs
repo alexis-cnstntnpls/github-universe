@@ -758,7 +758,7 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
     for n in &nodes {
         sqlx::query(
             "INSERT INTO nodes (code, depth, anchor, half_size, count, centroid, color, activity) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-             ON CONFLICT (code) DO UPDATE SET count=EXCLUDED.count, centroid=EXCLUDED.centroid, color=EXCLUDED.color, activity=EXCLUDED.activity",
+             ON CONFLICT (depth, code) DO UPDATE SET count=EXCLUDED.count, centroid=EXCLUDED.centroid, color=EXCLUDED.color, activity=EXCLUDED.activity",
         )
         .bind(n.code.code as i64)
         .bind(n.code.depth as i16)

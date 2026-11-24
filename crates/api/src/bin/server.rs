@@ -18,6 +18,14 @@ async fn main() -> Result<()> {
         .connect(&database_url)
         .await
         .context("connexion PostgreSQL")?;
+    // Migrations auto-appliquées au démarrage (idempotent : sqlx garde la
+    // trace dans _sqlx_migrations). Un « git pull » suivi d'un redémarrage ne
+    // doit JAMAIS casser l'API faute d'une colonne manquante.
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .context("migrations SQL (dossier migrations/) — base en lecture seule ?")?;
+    tracing::info!("migrations à jour");
     let token = std::env::var("GITHUB_TOKEN").ok();
     let state = AppState { pool, token };
 

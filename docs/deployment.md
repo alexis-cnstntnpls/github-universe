@@ -8,10 +8,15 @@ docker run -d --name gu-pg -e POSTGRES_PASSWORD=gu-universe -e POSTGRES_USER=gu 
   -e POSTGRES_DB=github_universe -p 5432:5432 postgres:16
 
 # 2. Ingestion (données réelles)
+#    NB : les migrations SQL du dossier migrations/ sont AUTO-APPLIQUÉES
+#    au démarrage de gu-ingest et gu-api-server (idempotent) — pas de pas
+#    manuel supplémentaire après un git pull.
 export DATABASE_URL=postgres://gu:gu-universe@127.0.0.1:5432/github_universe
 export GITHUB_TOKEN=ghp_...   # optionnel mais recommandé (rate limits)
 cargo run --release -p gu-github-ingest --bin gu-ingest -- gharchive --from $(date -d '2 days ago' +%F) --to $(date +%F)
-cargo run --release -p gu-github-ingest --bin gu-ingest -- enrich --top 2000 --readme-top 100
+# enrichissement DIVERSIFIÉ (strates de popularité + langages + activité
+# récente), budget borné et reprenable :
+cargo run --release -p gu-github-ingest --bin gu-ingest -- enrich --target 2000 --max-search 40 --readme 120
 cargo run --release -p gu-github-ingest --bin gu-ingest -- layout
 
 # 3. Build wasm + frontend
@@ -29,7 +34,7 @@ GU_STATIC_DIR=$PWD/apps/web/dist cargo run --release -p gu-api --bin gu-api-serv
 # toutes les heures : nouveaux événements GH Archive + rescoring
 0 * * * * cd /home/alexis/github-universe && DATABASE_URL=... cargo run --release -p gu-github-ingest --bin gu-ingest -- gharchive --from $(date -d '2 hours ago' +%F) --to $(date +%F) >> /var/log/gu-ingest.log 2>&1
 # tous les jours : ré-enrichissement + layout
-30 3 * * * cd /home/alexis/github-universe && DATABASE_URL=... cargo run --release -p gu-github-ingest --bin gu-ingest -- enrich --top 5000 >> /var/log/gu-ingest.log 2>&1 && DATABASE_URL=... cargo run --release -p gu-github-ingest --bin gu-ingest -- layout >> /var/log/gu-ingest.log 2>&1
+30 3 * * * cd /home/alexis/github-universe && DATABASE_URL=... cargo run --release -p gu-github-ingest --bin gu-ingest -- enrich --target 3000 --max-search 60 --readme 200 >> /var/log/gu-ingest.log 2>&1 && DATABASE_URL=... cargo run --release -p gu-github-ingest --bin gu-ingest -- layout >> /var/log/gu-ingest.log 2>&1
 ```
 
 ## Production

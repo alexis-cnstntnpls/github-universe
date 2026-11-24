@@ -39,7 +39,7 @@ cargo run -p gu-github-ingest --bin gu-ingest -- gharchive --from 2026-11-22 --t
 
 # 2) Enrichissement via l'API REST GitHub (top repos par stars + extraits de README)
 #    GITHUB_TOKEN facultatif (augmente les rate limits)
-GITHUB_TOKEN=ghp_... cargo run -p gu-github-ingest --bin gu-ingest -- enrich --top 500 --readme-top 20
+GITHUB_TOKEN=ghp_... cargo run -p gu-github-ingest --bin gu-ingest -- enrich --target 500 --max-search 20 --readme 50
 
 # 3) Layout spatial : communautés (détection auto), clusters, positions 3D, octree, relations
 cargo run -p gu-github-ingest --bin gu-ingest -- layout
