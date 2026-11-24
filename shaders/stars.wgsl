@@ -200,8 +200,9 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         // ---- étoile : DISQUE PLEIN net (les vraies étoiles ne sont pas
         // floues : le wow vient de la couleur, du scintillement et des
         // relations, pas du blur) ; membre solaire (limb darkening) résolu.
-        let crisp = smoothstep(1.0, 0.80, r);
-        let limb = smoothstep(1.0, 0.30, r) * 1.04;
+        // bornes croissantes (smoothstep inversé = comportement indéfini)
+        let crisp = 1.0 - smoothstep(0.80, 1.0, r);
+        let limb = (1.0 - smoothstep(0.30, 1.0, r)) * 1.04;
         let core = mix(crisp, limb, smoothstep(2.8, 7.0, base_px));
         // lueur immédiate très discrète (avant : gaussienne ×0.25 → trop flou)
         let glow = exp(-r2 * 12.0) * 0.06;

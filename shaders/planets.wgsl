@@ -1,9 +1,20 @@
 // GitHub Universe — systèmes planétaires autour d'une étoile sélectionnée.
 // Chaque planète matérialise une RELATION RÉELLE du repository (liens de la
-// base). Les orbites sont animées sur GPU ; chaque planète TOURNE sur elle-même
-// (axe et vitesse seedés par l'id du repo) ce qui fait lire la sphère, et porte
-// une texture procédurale distincte : tellurique érodée / géante gazeuse à
-// bandes / monde de glace à calottes, teintés par le langage réel du repo.
+// base). Les orbites sont animées sur GPU ; chaque planète TOURNE sur elle-même.
+//
+// ARCHITECTURE DES NORMALES (leçon d'un bug réel) :
+//   La normale sphérique NE PEUT PAS être interpolée depuis les sommets du
+//   billboard : les coins ont dot(c,c)=2, donc z=sqrt(max(0,1-2))=0 — au
+//   mieux des normales de bord, au pire des artefacts triangulaires (chaque
+//   triangle interpole différemment). On interpole UNIQUEMENT `billy` (une
+//   coordonnée affine [-1..1]²), et la normale est RECONSTRUITE PAR FRAGMENT :
+//   z = sqrt(max(0, 1 - dot(bl,bl))). L'éclairage est stable et lisse.
+//
+// SÉPARATION des rôles :
+//   - n          : normale GÉOMÉTRIQUE (éclairage, terminateur, spéculaire)
+//   - sample_n   : point de surface TOURNÉ (échantillonnage de texture)
+// La rotation de la surface défile la texture SOUS le terminateur ; elle ne
+// fait PAS tourner le terminateur lui-même.
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -25,22 +36,21 @@ struct Globals {
 
 @group(0) @binding(0) var<uniform> G: Globals;
 
-/// Uniform du système : étoile hôte + base caméra (repère monde) pour les
-/// normales du billboard sphérique.
+/// Uniform du système : étoile hôte + base caméra (repère monde).
 struct Sys {
     center: vec4<f32>,  // xyz = position cam-relative de l'étoile, w = rayon étoile
-    right: vec4<f32>,   // base caméra (repère monde)
-    up: vec4<f32>,
-    fwd: vec4<f32>,
+    right: vec4<f32>,   // base caméra en repère monde (right = quat*X)
+    up: vec4<f32>,      // up = quat*Y
+    fwd: vec4<f32>,     // fwd = quat*(-Z) (regard)
     params: vec4<f32>,  // x = fondu d'apparition, y = nb planètes, z/w inutilisés
 };
 
 @group(1) @binding(0) var<uniform> SYS: Sys;
 
 struct PlanetInst {
-    u: vec4<f32>,    // xyz = base u du plan orbital, w = rayon orbital
+    u: vec4<f32>,    // xyz = base u du plan orbital, w = rayon orbital (monde)
     v: vec4<f32>,    // xyz = base v du plan orbital, w = phase initiale
-    misc: vec4<f32>, // x = vitesse orbitale, y = rayon planète, z = seed, w = couleur RGBA8
+    misc: vec4<f32>, // x = vitesse orbitale, y = rayon planète (monde), z = seed, w = couleur RGBA8
 };
 
 @group(1) @binding(1) var<storage, read> planets: array<PlanetInst>;
@@ -49,12 +59,13 @@ struct PlanetInst {
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) billy: vec2<f32>, // coordonnée disque billboard [-1..1]
-    @location(1) nrm: vec3<f32>,   // normale sphérique en repère MONDE
-    @location(2) color: vec3<f32>,
-    @location(3) ppos: vec3<f32>,  // position cam-relative (pour L/V/H)
-    @location(4) pmisc: vec4<f32>, // x = seed, y = size_px, z = fade, w = spin
-    @location(5) axis: vec3<f32>,  // axe de rotation propre (repère monde)
+    // SEUL `billy` est interpolé (affine) : la normale est reconstruite par
+    // fragment — interpolation de normales = artefacts triangulaires.
+    @location(0) billy: vec2<f32>,
+    @location(1) color: vec3<f32>,
+    @location(2) ppos: vec3<f32>, // position cam-relative (pour L, V, H)
+    @location(3) pmisc: vec4<f32>, // x = seed, y = fade, z = spin, w = inutilisé
+    @location(4) axis: vec3<f32>, // axe de rotation propre (repère monde)
 };
 
 fn planet_axis(seed: f32) -> vec3<f32> {
@@ -80,35 +91,35 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let pos = SYS.center.xyz + off;
 
     let clip = G.view_proj * vec4<f32>(pos, 1.0);
-    // normale sphérique du billboard → repère monde via la base caméra
-    let z = sqrt(max(0.0, 1.0 - dot(c, c)));
-    let n = c.x * SYS.right.xyz + c.y * SYS.up.xyz + z * SYS.fwd.xyz;
-    // axe de rotation propre : dans le plan orbital du repo lié, seedé
-    let axis = normalize(cross(p.u.xyz, p.v.xyz) + planet_axis(p.misc.z) * 0.35);
-    // GARDE : derrière la caméra → hors écran (sinon voile plein écran)
-    if (clip.w <= 0.05 || clip.z / clip.w < 0.0 || clip.z / clip.w > 1.0) {
+
+    // GARDE : derrière la caméra → hors écran (un billboard géant derrière
+    // la caméra peindrait un voile sur toute la vue).
+    let z = clip.z / clip.w;
+    if (clip.w <= 0.05 || z < 0.0 || z > 1.0) {
         var out: VOut;
         out.clip = vec4<f32>(4.0e9, 4.0e9, 0.5, 1.0);
         out.billy = c;
-        out.nrm = n;
         out.color = vec3<f32>(0.0);
         out.ppos = pos;
         out.pmisc = vec4<f32>(0.0);
-        out.axis = axis;
+        out.axis = vec3<f32>(0.0, 1.0, 0.0);
         return out;
     }
-    let w = clip.w;
-    // taille écran de la planète ; bornée pour éviter les monstres
-    let size_px = clamp(p.misc.y * G.proj_scale / w, 1.3, G.resolution.y * 1.4) * 2.0;
-    let ndc = c * (size_px / G.resolution) * 2.0 * w;
+    // rayon apparent du disque (px) : cohérent avec le picking CPU
+    // (même formule : rayon_monde × proj_scale / w), borné pour éviter les
+    // monstres mais SOUS le cap du texte
+    let size_px = clamp(p.misc.y * G.proj_scale / clip.w, 1.25, G.resolution.y * 1.4);
+    let ndc = c * (size_px / G.resolution) * 2.0 * clip.w;
+
+    // axe de rotation propre : lié au plan orbital du repo lié, seedé
+    let axis = normalize(cross(p.u.xyz, p.v.xyz) + planet_axis(p.misc.z) * 0.35);
 
     var out: VOut;
     out.clip = vec4<f32>(clip.xy + ndc, clip.zw);
     out.billy = c;
-    out.nrm = n;
     out.color = gu_unpack_rgba(bitcast<u32>(p.misc.w)).rgb;
     out.ppos = pos;
-    out.pmisc = vec4<f32>(p.misc.z, size_px, SYS.params.x, 0.16 + 0.14 * fract(p.misc.z * 0.53));
+    out.pmisc = vec4<f32>(p.misc.z, SYS.params.x, 0.16 + 0.14 * fract(p.misc.z * 0.53), 0.0);
     out.axis = axis;
     return out;
 }
@@ -120,24 +131,23 @@ fn planet_class(seed: f32) -> u32 {
     return u32(fract(seed * 0.1031) * 3.0) % 3u;
 }
 
-/// Rotation propre : Rodrigues autour de l'axe, angle = spin × temps.
-fn spin(n: vec3<f32>, axis: vec3<f32>, a: f32) -> vec3<f32> {
+/// Rotation propre (Rodrigues) : appliquée aux SEULES coordonnées de texture.
+fn spin_vector(n: vec3<f32>, axis: vec3<f32>, a: f32) -> vec3<f32> {
     let s = sin(a);
     let c = cos(a);
     return n * c + cross(axis, n) * s + axis * dot(axis, n) * (1.0 - c);
 }
 
-/// Retourne (albedo_tex, spec_gain, is_ice).
+/// Retourne (tex, spec_gain, is_ice) — échantillonné sur le point de surface.
 fn planet_texture(p: vec3<f32>, seed: f32, cls: u32) -> vec3<f32> {
     if (cls == 1u) {
-        // GÉANTE GAZEUSE : bandes de latitude animées + tourbillon ovale
+        // GÉANTE GAZEUSE : bandes de latitude + tourbillon ovale
         let axis = planet_axis(seed);
         let lat = dot(p, axis);
         let lon = atan2(dot(p, cross(axis, vec3<f32>(0.3, 1.0, 0.1))), dot(p, cross(axis, vec3<f32>(1.0, 0.0, 0.2))));
         let band_wave = 3.0 + fract(seed * 0.37) * 4.0;
         let flow = gu_fbm(vec3<f32>(lon * 0.8, lat * 3.4, seed), 3u);
         let bands = 0.5 + 0.5 * sin(lat * (6.0 + band_wave) + flow * 2.6);
-        // grande tache ovale (comme Jupiter), position seedée
         let spot_c = normalize(axis * 2.0 + vec3<f32>(fract(seed * 0.71) * 2.0 - 1.0, 0.0, fract(seed * 0.33) * 2.0 - 1.0));
         let spot = smoothstep(0.86, 0.97, dot(p, spot_c));
         let tex = mix(bands, flow, 0.30) * (1.0 - spot * 0.45) * 0.85 + 0.18;
@@ -152,36 +162,39 @@ fn planet_texture(p: vec3<f32>, seed: f32, cls: u32) -> vec3<f32> {
         let tex = 0.62 + 0.30 * cracks * cracks - marbling * 0.25 + cap * 0.35;
         return vec3<f32>(tex, 0.55, 1.0);
     }
-    // TELLURIQUE : continents érodés (fbm ridged 2 échelles), océans sombres
+    // TELLURIQUE : continents érodés (fbm ridged 2 échelles), océans spéculaires
     let q = p * (2.6 + 1.8 * fract(seed * 0.29)) + vec3<f32>(seed * 0.17, seed, seed * 0.05);
     let cont = gu_fbm(q, 4u);
     let ridge = 1.0 - abs(gu_fbm(q * 2.7 + vec3<f32>(seed * 0.03), 3u) * 2.0 - 1.0);
     let detail = gu_fbm(q * 8.0 + vec3<f32>(seed), 2u) * 0.22;
     let land = smoothstep(0.42, 0.52, cont);
     let tex = mix(0.18, 0.55 + ridge * 0.45, land) + detail * 0.3;
-    return vec3<f32>(tex, smoothstep(0.40, 0.46, 1.0 - cont) * 0.85, 0.0);
+    return vec3<f32>(tex, (1.0 - land) * 0.8, 0.0);
 }
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
-    let b = in.billy;
-    let r2 = dot(b, b);
-    if (r2 >= 1.0) { discard; }
-    let n0 = normalize(in.nrm);
+    // — reconstruction de la normale SPHÉRIQUE par fragment —
+    let bl = in.billy;
+    let r2 = dot(bl, bl);
+    if (r2 >= 1.0) { discard; } // masque disque
+    let z = sqrt(max(0.0, 1.0 - r2)); // hiérarchie NaN/EPS : jamais négatif
+    // normale locale → repère monde via la base caméra (convention :
+    // right = quat*X, up = quat*Y, fwd = quat*(-Z), maintenue côté CPU)
+    let n = bl.x * SYS.right.xyz + bl.y * SYS.up.xyz + z * SYS.fwd.xyz;
 
-    // éclairage : l'étoile hôte est la seule source de lumière (univers noir)
+    // éclairage : l'étoile hôte est la seule source (univers noir)
     let L = normalize(SYS.center.xyz - in.ppos);
     let V = normalize(-in.ppos);
     let H = normalize(L + V);
 
-    // rotation propre : la surface DÉFILE sous la lumière → on lit la sphère
-    var n = spin(n0, in.axis, G.time * in.pmisc.w);
+    // échantillonnage : le point de surface TOURNÉ défile la texture ;
+    // la normale d'éclairage (n) reste fixe → terminateur stable
+    let sample_n = spin_vector(n, in.axis, G.time * in.pmisc.z);
 
     let cls = planet_class(in.pmisc.x);
-    let tex = planet_texture(n, in.pmisc.x, cls);
+    let tex = planet_texture(sample_n, in.pmisc.x, cls);
 
-    // teinte : langue réelle du repo lié, dérivée par planète (hue/bright
-    // jitter) pour que deux planètes ne se ressemblent jamais
     var albedo = in.color;
     if (cls == 2u) {
         albedo = mix(in.color, vec3<f32>(0.80, 0.86, 0.95), 0.40);
@@ -193,28 +206,23 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
 
     let base = albedo * tex.x;
 
-    // diffuse + assombrissement du centre au bord (limb darkening solaire)
+    // diffuse + assombrissement du centre au bord (limb darkening)
     let diff = clamp(dot(n, L), 0.0, 1.0);
-    let zc = sqrt(max(0.0, 1.0 - r2));
-    let limb = 0.35 + 0.65 * zc;
+    let limb = 0.35 + 0.65 * z;
     let day = pow(diff, 0.9) * limb;
-    // la face nuit reste REPÉRABLE (sinon des planètes entières disparaissent
-    // selon la phase) mais toujours très sombre : l'espace est noir
-    let ambient = 0.10;
-    // spéculaire : l'eau/glace brille, le rocheux non
+    let ambient = 0.10; // face nuit repérable mais sombre
     let spec = pow(clamp(dot(n, H), 0.0, 1.0), 42.0) * tex.y * limb;
 
-    // limbe atmosphérique : lueur fine ; un reliquat existe aussi côté nuit
-    // pour que chaque planète reste localisable dans l'obscurité
-    let rim_k = pow(1.0 - zc, 3.5);
-    let rim = rim_k * (0.22 + 0.78 * diff) * 0.38;
+    // limbe atmosphérique : reliquat côté nuit pour localiser la planète
+    let rim = pow(1.0 - z, 3.5) * (0.22 + 0.78 * diff) * 0.38;
     let atmo = mix(vec3<f32>(0.55, 0.75, 0.92), vec3<f32>(0.8, 0.72, 0.55), sep * 0.5);
 
-    let edge = smoothstep(1.0, 0.985, sqrt(r2));
+    // bord net anti-aliasé (bornes CROISSANTES — smoothstep inversé = UB WebGPU)
+    let edge = 1.0 - smoothstep(0.985, 1.0, sqrt(r2));
     var emit = base * (ambient + day * 1.45);
     emit += vec3<f32>(spec) * (0.4 + 0.6 * day) * (1.0 + tex.y * 0.8);
     emit += atmo * rim;
-    emit *= edge * in.pmisc.z;
+    emit *= edge * in.pmisc.y; // le fondu porte sur TOUS les canaux, avant blending
 
     return vec4<f32>(emit, 1.0);
 }

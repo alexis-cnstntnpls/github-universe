@@ -426,8 +426,27 @@ impl UniverseApp {
             _ => gu_engine::QualityTier::High,
         };
         let mut e = self.inner.borrow_mut();
-        e.quality.tier = t;
-        e.quality.auto = false;
+        e.quality.set_tier(t); // wanted = t, auto = false (contrôleur v2)
+    }
+
+    /// Mode Auto réel : remonte progressivement jusqu'au plafond `cap`.
+    #[wasm_bindgen(js_name = setQualityAuto)]
+    pub fn set_quality_auto(&mut self, on: bool, cap: u8) {
+        let t = match cap {
+            0 => gu_engine::QualityTier::Low,
+            1 => gu_engine::QualityTier::Medium,
+            2 => gu_engine::QualityTier::High,
+            _ => gu_engine::QualityTier::Ultra,
+        };
+        let mut e = self.inner.borrow_mut();
+        e.quality.set_auto(on, t);
+    }
+
+    /// À appeler sur `visibilitychange`/reprise de focus : neutralise les
+    /// mesures pour éviter une décision hâtive sur des frames aberrantes.
+    #[wasm_bindgen(js_name = onVisibilityResume)]
+    pub fn on_visibility_resume(&mut self) {
+        self.inner.borrow_mut().on_visibility_resume();
     }
 
     #[wasm_bindgen(js_name = setBloom)]

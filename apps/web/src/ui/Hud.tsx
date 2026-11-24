@@ -21,7 +21,7 @@ export default function Hud({ stats, meta, deviceLost, error }: Props) {
   const [galaxies, setGalaxies] = useState<GalaxyInfo[]>([]);
   const [showGalaxies, setShowGalaxies] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [quality, setQuality] = useState(2);
+  const [quality, setQuality] = useState<number | 'auto'>(2);
   const [bloom, setBloom] = useState(true);
   const [bloomStrength, setBloomStrength] = useState(1.0);
   const [exposure, setExposure] = useState(1.0);
@@ -154,19 +154,30 @@ export default function Hud({ stats, meta, deviceLost, error }: Props) {
           <label className="row">
             <span>Qualité</span>
             <select
-              value={quality}
+              value={String(quality)}
               onChange={(e) => {
-                const v = Number(e.target.value);
-                setQuality(v);
-                gu.setQuality(v);
+                const raw = e.target.value;
+                // mode Auto réel : le moteur remonte seul jusqu'à High
+                if (raw === 'auto') {
+                  setQuality('auto');
+                  gu.setQualityAuto(true, 2);
+                } else {
+                  const v = Number(raw);
+                  setQuality(v);
+                  gu.setQuality(v);
+                }
               }}
             >
+              <option value="auto">Auto (adaptatif)</option>
               {QUALITY_NAMES.map((n, i) => (
-                <option key={i} value={i}>
+                <option key={i} value={String(i)}>
                   {n}
                 </option>
               ))}
             </select>
+            <span className="hint">
+              effectif&nbsp;: {stats ? QUALITY_NAMES[stats.quality] ?? stats.quality : '—'}
+            </span>
           </label>
           <label className="row">
             <span>Bloom</span>

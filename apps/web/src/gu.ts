@@ -173,6 +173,12 @@ export class GuBridge {
   setQuality(tier: number): void {
     this.app?.setQuality(tier);
   }
+  setQualityAuto(on: boolean, cap: number): void {
+    this.app?.setQualityAuto(on, cap);
+  }
+  onVisibilityResume(): void {
+    this.app?.onVisibilityResume();
+  }
   setBloom(on: boolean, strength: number): void {
     this.app?.setBloom(on, strength);
   }
