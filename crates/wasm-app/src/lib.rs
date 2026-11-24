@@ -401,13 +401,33 @@ impl UniverseApp {
     }
 
     /// Ingère une tuile binaire. Renvoie le nombre d'étoiles.
+    /// En cas d'échec (tuile corrompue, plus de slot), le résultat négatif
+    /// est signalé à la machine d'état du streaming pour un retry avec
+    /// backoff — la tuile ne reste jamais bloquée.
     #[wasm_bindgen(js_name = ingestRegion)]
     pub fn ingest_region(&mut self, bytes: &[u8]) -> Result<u32, JsValue> {
-        self.inner
-            .borrow_mut()
-            .ingest_region(bytes)
-            .map(|n| n as u32)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+        let res = self.inner.borrow_mut().ingest_region(bytes);
+        match res {
+            Ok(n) => Ok(n as u32),
+            Err(e) => {
+                // en-tête GUR1 : depth à l'octet 8, code aux octets 16..24
+                if bytes.len() >= 24 {
+                    let code = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or([0; 8]));
+                    self.inner.borrow_mut().on_region_result(bytes[8], code, false, false);
+                }
+                Err(JsValue::from_str(&e.to_string()))
+            }
+        }
+    }
+
+    /// Résultat d'une requête de région : alimente la machine d'état du
+    /// streaming (ok=false → retry avec backoff ; empty=true → 404 confirmé,
+    /// état terminal). À appeler pour TOUTE réponse du serveur qui n'aboutit
+    /// pas à ingestRegion.
+    #[wasm_bindgen(js_name = onRegionResult)]
+    pub fn on_region_result(&mut self, depth: u8, code: f64, ok: bool, empty: bool) {
+        let mut e = self.inner.borrow_mut();
+        e.on_region_result(depth, code as u64, ok, empty);
     }
 
     /// Données synthétiques de test du moteur (clairement identifiées comme telles).

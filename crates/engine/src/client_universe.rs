@@ -119,13 +119,58 @@ impl ClientUniverse {
     }
 }
 
+/// État d'une tuile en streaming — plus jamais « demandée pour toujours » :
+/// chaque tuile manquante est DANS UN ÉTAT, avec un âge, des tentatives et
+/// un statut permanent éventuel.
+#[derive(Debug, Clone)]
+pub struct TilePending {
+    pub attempts: u8,
+    /// temps depuis la dernière émission (s)
+    pub age_s: f32,
+    /// true = n'est plus jamais demandée (vide CONFIRMÉ par le serveur, ou
+    /// échecs répétés) — état terminal distinct d'une panne
+    pub permanent: bool,
+}
+impl TilePending {
+    /// en vol : attend la réponse depuis moins de TIMEOUT
+    pub fn in_flight(&self) -> bool {
+        self.age_s < Self::TIMEOUT_S
+    }
+    pub const TIMEOUT_S: f32 = 4.0;
+    pub const MAX_ATTEMPTS: u8 = 4;
+    /// au-delà, une entrée non-morte est oubliée : une future visite repart
+    /// de zéro (l'utilisateur a quitté la région)
+    pub const FORGET_S: f32 = 90.0;
+    /// au-delà, une entrée MORTE est aussi oubliée : le serveur a une
+    /// nouvelle chance (auto-guérison) sans être martelé
+    pub const FORGET_DEAD_S: f32 = 600.0;
+    /// backoff exponentiel entre les tentatives
+    pub fn backoff_s(attempts: u8) -> f32 {
+        1.5f32.powi(attempts as i32 - 1).min(10.0)
+    }
+}
+
+/// Plafond CPU des tuiles chargées (LRU) : un déplacement prolongé ne doit
+/// pas croître en mémoire indéfiniment.
+pub const MAX_CPU_TILES: usize = 512;
+
 pub struct ClientUniverse {
     pub meta: Option<UniverseMeta>,
     pub galaxies: Vec<GalaxyInfo>,
     pub tiles: HashMap<NodeCode, Tile>,
     pub slot_of: HashMap<NodeCode, usize>,
     pub free_slots: VecDeque<usize>,
-    pub requested: HashSet<NodeCode>,
+    /// tuiles en vol / en backoff / confirmées vides ou mortes
+    pub pending: HashMap<NodeCode, TilePending>,
+    /// codes confirmés VIDES par le serveur (404 légitime) — jamais redemandés
+    pub confirmed_empty: HashSet<NodeCode>,
+    /// dernière utilisation de chaque tuile (LRU, âge de frame moteur)
+    pub tile_last_use: HashMap<NodeCode, u64>,
+    /// nombre de tuiles vivantes contenant chaque étoile (éviction sûre
+    /// de by_id : une étoile peut vivre dans plusieurs tuiles)
+    pub star_refs: HashMap<RepoId, u32>,
+    /// compteur global de frames (pour l'horloge du LRU)
+    pub frame_no: u64,
     pub by_id: HashMap<RepoId, ([f64; 3], String)>,
     /// mode sans streaming (données synthétiques de test du moteur)
     pub no_stream: bool,
@@ -141,7 +186,11 @@ impl Default for ClientUniverse {
             tiles: HashMap::new(),
             slot_of: HashMap::new(),
             free_slots: (0..MAX_TILE_SLOTS - 1).collect(), // le dernier slot est réservé au système (anneaux)
-            requested: HashSet::new(),
+            pending: HashMap::new(),
+            confirmed_empty: HashSet::new(),
+            tile_last_use: HashMap::new(),
+            star_refs: HashMap::new(),
+            frame_no: 0,
             by_id: HashMap::new(),
             no_stream: false,
             stream_max_depth: DEFAULT_STREAM_MAX_DEPTH,
@@ -205,8 +254,29 @@ impl ClientUniverse {
             self.by_id.insert(s.id, (world, name));
         }
 
+        // décompte EXACT : l'ancien total cumulait les ré-ingestions
+        if let Some(prev) = self.tiles.get(&code) {
+            self.total_stars_loaded -= prev.stars.len().min(self.total_stars_loaded);
+        }
         self.total_stars_loaded += n;
-        self.requested.remove(&code);
+        // l'ancienne version de la tuile (ré-ingestion / doublon) est
+        // remplacée : son étoilage revient au refcount correct ci-dessous.
+        if let Some(prev) = self.tiles.get(&code) {
+            for st in &prev.stars {
+                if let Some(r) = self.star_refs.get_mut(&st.id) {
+                    *r = r.saturating_sub(1);
+                    if *r == 0 {
+                        self.star_refs.remove(&st.id);
+                    }
+                }
+            }
+        }
+        for st in &tile.stars {
+            *self.star_refs.entry(st.id).or_insert(0) += 1;
+        }
+        self.pending.remove(&code);
+        self.tile_last_use.insert(code, self.frame_no);
+        self.evict_cpu_tiles();
         self.tiles.insert(code, Tile {
             code,
             anchor: tile.anchor,
@@ -288,6 +358,175 @@ impl ClientUniverse {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Machine d'état du streaming
+    // ------------------------------------------------------------------
+
+
+    /// Une tuile manquante peut-elle être demandée maintenant ?
+    /// false si : chargée, confirmée vide, en vol, en backoff, ou morte.
+    pub fn tile_requestable(&self, code: NodeCode) -> bool {
+        if self.tiles.contains_key(&code) {
+            return false; // déjà chargée
+        }
+        if self.confirmed_empty.contains(&code) {
+            return false; // vide confirmé par le serveur : état terminal
+        }
+        match self.pending.get(&code) {
+            None => true, // jamais demandée
+            Some(p) => {
+                if p.permanent {
+                    return false; // morte après épuisement des tentatives
+                }
+                if p.in_flight() {
+                    return false; // réponse attendue
+                }
+                if p.attempts >= TilePending::MAX_ATTEMPTS {
+                    return false; // plus de tentatives : sera marquée morte au tick
+                }
+                // timeout écoulé : devient ré-émissible après le backoff
+                p.age_s >= TilePending::TIMEOUT_S + TilePending::backoff_s(p.attempts)
+            }
+        }
+    }
+
+    /// Marque une demande comme émise (en vol), avec une tentative de plus.
+    pub fn emit_request(&mut self, code: NodeCode) {
+        let p = self
+            .pending
+            .entry(code)
+            .or_insert(TilePending { attempts: 0, age_s: 0.0, permanent: false });
+        p.attempts += 1;
+        p.age_s = 0.0;
+    }
+
+    /// Fait avancer l'horloge du streaming :
+    /// - âge les demandes en vol ;
+    /// - marque morte une tuile dont la DERNIÈRE tentative a expiré
+    ///   (toutes épuisées) — plus jamais redemandée ;
+    /// - purge les entrées oubliées : une tuile que plus rien ne regarde
+    ///   depuis FORGET_S repartira de zéro à sa prochaine visite
+    ///   (auto-guérison si le serveur se rétablit, mémoire bornée).
+    pub fn tick_streaming(&mut self, dt: f32) {
+        if self.pending.is_empty() {
+            return;
+        }
+        for p in self.pending.values_mut() {
+            p.age_s += dt;
+        }
+        let dead: Vec<NodeCode> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| {
+                !p.permanent
+                    && p.attempts >= TilePending::MAX_ATTEMPTS
+                    && p.age_s > TilePending::TIMEOUT_S
+            })
+            .map(|(c, _)| *c)
+            .collect();
+        for c in dead {
+            // morte : gardée (peu nombreuses) mais plus demandable
+            if let Some(p) = self.pending.get_mut(&c) {
+                p.permanent = true;
+            }
+        }
+        // purge mémoire : entrées plus regardées depuis longtemps
+        // (les mortes attendent FORGET_DEAD_S : le serveur a une nouvelle
+        // chance, mais sans être martelé)
+        let stale: Vec<NodeCode> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| {
+                p.age_s > TilePending::FORGET_DEAD_S
+                    || (!p.permanent && p.age_s > TilePending::FORGET_S)
+            })
+            .map(|(c, _)| *c)
+            .collect();
+        for c in stale {
+            self.pending.remove(&c);
+        }
+    }
+
+    /// Résultat asynchrone d'une requête de tuile.
+    /// - ok=false : échec temporaire (réseau/5xx) → retry avec backoff.
+    /// - empty=true : le serveur confirme l'absence de données (404) →
+    ///   états terminaux, jamais redemandée (mais reste retirables si le
+    ///   layout change de version : voir reset_for_new_layout).
+    /// - ok=true : succès — la tuile arrive par ingest_region (no-op ici).
+    pub fn on_region_result(&mut self, depth: u8, code: u64, ok: bool, empty: bool) {
+        let key = NodeCode { depth, code };
+        if self.tiles.contains_key(&key) {
+            return; // déjà ingérée : rien à faire
+        }
+        if empty {
+            self.pending.remove(&key);
+            self.confirmed_empty.insert(key);
+            return;
+        }
+        match self.pending.get_mut(&key) {
+            None => {
+                // réponse non sollicitée (rare) : compte comme une tentative échouée
+                self.pending.insert(
+                    key,
+                    TilePending { attempts: 1, age_s: TilePending::TIMEOUT_S, permanent: false },
+                );
+            }
+            Some(p) => {
+                if !ok {
+                    // expire immédiatement ; le backoff décidera du retry
+                    p.age_s = p.age_s.max(TilePending::TIMEOUT_S);
+                }
+                // ok sans tuile (ex. 204) : garde la demande en vol jusqu'au timeout
+            }
+        }
+    }
+
+    /// Nouvelle version du layout : les anciens « vides confirmés » et états
+    /// morts ne sont plus valides — tout redevient demandable.
+    pub fn reset_streaming(&mut self) {
+        self.confirmed_empty.clear();
+        self.pending.clear();
+    }
+
+    /// Éviction LRU des tuiles CPU au-delà de `limit` (borné : un long
+    /// déplacement ne doit pas faire croître la mémoire indéfiniment).
+    /// Libère aussi le slot GPU de la victime.
+    fn evict_cpu_tiles_with(&mut self, limit: usize) {
+        if self.tiles.len() <= limit {
+            return;
+        }
+        // victimes = les moins récemment utilisées
+        let mut order: Vec<(NodeCode, u64)> = self
+            .tiles
+            .keys()
+            .map(|c| (*c, self.tile_last_use.get(c).copied().unwrap_or(0)))
+            .collect();
+        order.sort_by_key(|(_, u)| *u);
+        let excess = self.tiles.len().saturating_sub(limit);
+        for (code, _) in order.into_iter().take(excess) {
+            self.release_slot(&code);
+            if let Some(t) = self.tiles.remove(&code) {
+                self.tile_last_use.remove(&code);
+                self.total_stars_loaded = self.total_stars_loaded.saturating_sub(t.stars.len());
+                // l'étoile peut vivre dans d'autres tuiles : by_id ne meurt
+                // qu'à refcount nul.
+                for st in &t.stars {
+                    if let Some(r) = self.star_refs.get_mut(&st.id) {
+                        *r = r.saturating_sub(1);
+                        if *r == 0 {
+                            self.star_refs.remove(&st.id);
+                            self.by_id.remove(&st.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn evict_cpu_tiles(&mut self) {
+        self.evict_cpu_tiles_with(MAX_CPU_TILES);
+    }
+
     /// Construit les buffers GPU d'une tuile (à appeler après acquire_slot).
     pub fn gpu_buffers(
         &self,
@@ -344,6 +583,7 @@ impl ClientUniverse {
         let mut requests: Vec<NodeCode> = Vec::new();
         let mut requested_this_frame = 0usize;
         let mut budget = params.max_instances;
+        self.frame_no = self.frame_no.wrapping_add(1);
 
         // pile de traversal : (code, parent_slot, index_dans_aggs_parent)
         let mut stack: Vec<(NodeCode, Option<(usize, u32)>)> = vec![(NodeCode::ROOT, None)];
@@ -358,16 +598,23 @@ impl ClientUniverse {
             }
             let px = screen_size_px(radius, dist, fov_y, view_height_px);
 
+            // tuile visitée = utilisée (LRU) — marqué avant l'emprunt
+            if self.tiles.contains_key(&code) {
+                self.tile_last_use.insert(code, self.frame_no);
+            }
             let tile = self.tiles.get(&code);
             match tile {
                 None => {
-                    // tuile manquante : la demander (si streaming actif)
+                    // tuile manquante : la demander SEULEMENT si l'état le
+                    // permet : pas en vol, pas en backoff, pas confirmée vide,
+                    // pas morte après MAX_ATTEMPTS.
+                    let loadable = self.tile_requestable(code);
                     if !self.no_stream
                         && code.depth <= self.stream_max_depth
                         && requested_this_frame < params.max_requests_per_frame
-                        && !self.requested.contains(&code)
+                        && loadable
                     {
-                        self.requested.insert(code);
+                        self.emit_request(code);
                         requests.push(code);
                         requested_this_frame += 1;
                     }
@@ -449,16 +696,21 @@ impl ClientUniverse {
                             && code.depth < self.stream_max_depth
                             && requested_this_frame < params.max_requests_per_frame
                         {
+                            // collecte d'abord (l'emprunt de `t` vit), puis
+                            // émission après libération — évite le conflit d'emprunt
+                            let mut wanted: Vec<NodeCode> = Vec::new();
                             for agg in t.aggs.iter().skip(1) {
                                 let child = NodeCode { depth: code.depth + 1, code: agg.code };
-                                if !self.tiles.contains_key(&child)
-                                    && !self.requested.contains(&child)
-                                    && requested_this_frame < params.max_requests_per_frame
+                                if requested_this_frame < params.max_requests_per_frame
+                                    && self.tile_requestable(child)
                                 {
-                                    self.requested.insert(child);
-                                    requests.push(child);
+                                    wanted.push(child);
                                     requested_this_frame += 1;
                                 }
+                            }
+                            for child in wanted {
+                                self.emit_request(child);
+                                requests.push(child);
                             }
                         }
                     }
@@ -651,4 +903,190 @@ impl ClientUniverse {
 fn smootherstep01(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cu() -> ClientUniverse {
+        ClientUniverse::default()
+    }
+
+    #[test]
+    fn tuile_jamais_demandee_est_demandable() {
+        let u = cu();
+        let code = NodeCode { depth: 3, code: 42 };
+        assert!(u.tile_requestable(code));
+    }
+
+    #[test]
+    fn en_vol_puis_backoff_puis_retry() {
+        let mut u = cu();
+        let code = NodeCode { depth: 3, code: 42 };
+        u.emit_request(code); // 1re demande
+        assert!(!u.tile_requestable(code), "en vol : pas redemandée");
+        // attend le timeout (4 s)
+        u.tick_streaming(4.5);
+        assert!(
+            !u.tile_requestable(code),
+            "backoff de la 1re tentative pas encore écoulé"
+        );
+        u.tick_streaming(TilePending::backoff_s(1) + 0.1); // backoff écoulé
+        assert!(u.tile_requestable(code), "ré-émissible après backoff");
+        u.emit_request(code); // 2e tentative
+        assert!(!u.tile_requestable(code));
+    }
+
+    #[test]
+    fn echec_reseau_reessaie_apres_backoff() {
+        let mut u = cu();
+        let code = NodeCode { depth: 2, code: 7 };
+        u.emit_request(code);
+        // le serveur répond 500 : échec temporaire signalé
+        u.on_region_result(2, 7, false, false);
+        assert!(!u.tile_requestable(code), "backoff en cours");
+        u.tick_streaming(TilePending::backoff_s(1) + 0.1);
+        assert!(u.tile_requestable(code), "retry autorisé");
+    }
+
+    #[test]
+    fn vide_confirme_nest_plus_jamais_demande() {
+        let mut u = cu();
+        let code = NodeCode { depth: 4, code: 100 };
+        u.emit_request(code);
+        u.on_region_result(4, 100, false, true); // 404 : vide confirmé
+        assert!(u.confirmed_empty.contains(&code));
+        u.tick_streaming(60.0);
+        assert!(!u.tile_requestable(code), "état terminal");
+    }
+
+    #[test]
+    fn mortes_apres_tentatives_epuisees() {
+        let mut u = cu();
+        let code = NodeCode { depth: 1, code: 3 };
+        // épuise les tentatives
+        for _ in 0..TilePending::MAX_ATTEMPTS {
+            u.emit_request(code);
+            u.on_region_result(1, 3, false, false); // échec réseau signalé
+            // attend timeout + backoff pour la suivante
+            u.tick_streaming(TilePending::TIMEOUT_S + TilePending::backoff_s(TilePending::MAX_ATTEMPTS) + 0.1);
+        }
+        u.tick_streaming(1.0);
+        assert!(!u.tile_requestable(code), "morte après MAX_ATTEMPTS");
+        let p = u.pending.get(&code).expect("toujours dans pending");
+        assert!(p.permanent, "marquée permanente");
+    }
+
+    #[test]
+    fn timeout_solitaire_puis_mort_sans_retour_js() {
+        // cas réel du bug : JS ne répond JAMAIS (fetch perdu). En production,
+        // traverse() ré-émet quand tile_requestable() redevient vraie : la tuile
+        // épuise ses tentatives puis meurt — sans bloquer les autres.
+        let mut u = cu();
+        let code = NodeCode { depth: 5, code: 9 };
+        u.emit_request(code);
+        let mut emissions = 1u8;
+        for _ in 0..400 {
+            u.tick_streaming(0.5); // 200 s simulées
+            if emissions < TilePending::MAX_ATTEMPTS && u.tile_requestable(code) {
+                u.emit_request(code); // traverse redemande
+                emissions += 1;
+            }
+        }
+        assert_eq!(emissions, TilePending::MAX_ATTEMPTS, "toutes les tentatives émises");
+        let p = u.pending.get(&code).expect("entrée morte conservée");
+        assert!(p.permanent, "morte après épuisement");
+        assert!(
+            !u.tile_requestable(code),
+            "plus jamais redemandée sans reset_streaming"
+        );
+        // auto-guérison : après FORGET_DEAD_S l'entrée morte est purgée —
+        // une re-visite repart de zéro
+        u.tick_streaming(TilePending::FORGET_DEAD_S + 2.0);
+        assert!(u.pending.get(&code).is_none(), "entrée morte purgée à terme");
+        assert!(u.tile_requestable(code), "redemandable après guérison");
+    }
+
+    #[test]
+    fn reset_streaming_reactive_les_terminales() {
+        let mut u = cu();
+        let code = NodeCode { depth: 4, code: 100 };
+        u.on_region_result(4, 100, false, true);
+        assert!(!u.tile_requestable(code));
+        u.reset_streaming(); // nouvelle version du layout
+        assert!(u.tile_requestable(code), "redemandable après reset");
+    }
+
+    #[test]
+    fn eviction_lru_borne_et_purge() {
+        let mut u = cu();
+        // 8 tuiles factices, limite 4
+        for i in 0..8u64 {
+            let code = NodeCode { depth: 2, code: i };
+            let mut stars = Vec::new();
+            if i % 2 == 0 {
+                // étoile partagée entre deux tuiles : id = i/2
+                stars = vec![fake_star(i / 2)];
+            }
+            u.tiles.insert(
+                code,
+                Tile {
+                    code,
+                    anchor: [0.0; 3],
+                    stars,
+                    names: vec![],
+                    aggs: vec![],
+                    links: vec![],
+                    slot: None,
+                    self_agg: fake_agg(i),
+                },
+            );
+            u.tile_last_use.insert(code, i);
+            // simule l'index by_id des étoiles réelles
+            if i % 4 == 0 {
+                u.by_id.insert(i / 2, ([0.0; 3], format!("r{i}")));
+                u.star_refs.insert(i / 2, 2); // vit dans deux tuiles
+            }
+        }
+        assert_eq!(u.tiles.len(), 8);
+        u.evict_cpu_tiles_with(4);
+        assert_eq!(u.tiles.len(), 4, "bornée à la limite");
+        // les 4 plus récentes (i = 4..7) survivent
+        for i in 4..8u64 {
+            assert!(u.tiles.contains_key(&NodeCode { depth: 2, code: i }), "tuile {i} gardée");
+        }
+        // étoile id 0 vitait dans les tuiles 0 et 2... retire les deux et
+        // reste vivante dans la tuile 4 (refcount 2 → 1) : by_id conservé
+        assert!(u.by_id.contains_key(&0), "étoile encore vivante ailleurs");
+        assert!(!u.tiles.contains_key(&NodeCode { depth: 2, code: 0 }));
+    }
+
+    fn fake_star(id: u64) -> WireStar {
+        WireStar {
+            id,
+            pos: [0.0; 3],
+            size: 1.0,
+            color: 0xFFFFFFFF,
+            pulse: 0.0,
+            intensity: 1.0,
+            lang: 0,
+            stars_log: 0,
+            flags: 0,
+            _pad: [0; 7],
+        }
+    }
+
+    fn fake_agg(code: u64) -> WireAgg {
+        WireAgg {
+            code,
+            count: 1,
+            centroid: [0.0; 3],
+            size: 1.0,
+            color: 0xFF8A8F98,
+            activity: 0.0,
+            flags: 0,
+            _pad: [0; 3],
+        }
+    }
 }

@@ -190,10 +190,22 @@ export default function App() {
                     app.ingestRegion(new Uint8Array(buf));
                     regionsIngested++;
                     regionBytes += buf.byteLength;
+                    return;
                   }
+                  // 204 : région vide côté serveur — pas un échec
+                  app.onRegionResult(depth, code, false, true);
+                } else if (r.status === 404) {
+                  // région inexistante : état terminal, ne plus jamais la demander
+                  app.onRegionResult(depth, code, false, true);
+                } else {
+                  // 5xx / rate limit : retry avec backoff côté moteur
+                  app.onRegionResult(depth, code, false, false);
                 }
               })
-              .catch(() => {})
+              .catch(() => {
+                // réseau tombé : retry avec backoff
+                if (app) app.onRegionResult(depth, code, false, false);
+              })
               .finally(() => inflight.delete(key));
           },
           onStats: () => {},
@@ -298,10 +310,20 @@ export default function App() {
               .then(async (r) => {
                 if (r.ok) {
                   const buf = await r.arrayBuffer();
-                  if (buf.byteLength > 64 && app) app.ingestRegion(new Uint8Array(buf));
+                  if (buf.byteLength > 64) {
+                    if (app) app.ingestRegion(new Uint8Array(buf));
+                    return;
+                  }
+                  if (app) app.onRegionResult(depth, code, false, true);
+                } else if (app) {
+                  // 404 = vide confirmé (terminal) ; autre statut = retry backoff
+                  const empty = r.status === 404 || r.status === 204;
+                  app.onRegionResult(depth, code, false, empty);
                 }
               })
-              .catch(() => {})
+              .catch(() => {
+                if (app) app.onRegionResult(depth, code, false, false);
+              })
               .finally(() => inflight.delete(key));
           },
           onStats: () => {}, onPick: () => {}, onLabels: () => {},
