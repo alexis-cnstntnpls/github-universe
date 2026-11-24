@@ -2,7 +2,9 @@
 //!
 //! Construction déterministe de l'univers à partir de métadonnées réelles :
 //! 1. **Features** : TF-IDF sur description/README + one-hot langage + topics ;
-//! 2. **Similarité** : cosinus sur vecteurs creux ;
+//! 2. **Similarité** : cosinus sur vecteurs creux via **index inversé**
+//!    (`SparseIndex`) — kNN exact en O(NNZ) par requête au lieu du balayage
+//!    quadratique O(n²·cos) ;
 //! 3. **Graphe kNN** + **propagation d'étiquettes** → communautés (galaxies),
 //!    détectées automatiquement (pas de liste statique) ;
 //! 4. **k-means** dans chaque communauté → amas stellaires ;
@@ -18,6 +20,9 @@ use gu_spatial::UNIVERSE_HALF_EXTENT;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::collections::{HashMap, HashSet};
+
+pub mod index;
+pub use index::SparseIndex;
 
 // ---------------------------------------------------------------------------
 // Tokenisation + TF-IDF
@@ -133,20 +138,11 @@ pub fn cosine(a: &SparseVec, b: &SparseVec) -> f32 {
 
 /// Construit le graphe kNN (k voisins les plus similaires, poids = cosinus).
 /// Ne garde que les arêtes au-dessus d'un seuil pour éviter le bruit.
+/// Implémentation : index inversé exact `O(NNZ)` par document, parallèle
+/// (rayon) — le balayage quadratique `O(n²)` ne passait pas l'échelle au-delà
+/// de quelques milliers de repositories.
 pub fn knn_graph(vectors: &[SparseVec], k: usize, min_sim: f32) -> Vec<Vec<(u32, f32)>> {
-    let n = vectors.len();
-    let mut graph: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n];
-    for i in 0..n {
-        let mut sims: Vec<(u32, f32)> = (0..n)
-            .filter(|&j| j != i)
-            .map(|j| (j as u32, cosine(&vectors[i], &vectors[j])))
-            .filter(|(_, s)| *s >= min_sim)
-            .collect();
-        sims.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-        sims.truncate(k);
-        graph[i] = sims;
-    }
-    graph
+    SparseIndex::build(vectors).knn_graph(k, min_sim)
 }
 
 /// Propagation d'étiquettes déterministe (ordre fixe, départage par plus petit label).
@@ -188,24 +184,34 @@ pub fn label_propagation(graph: &[Vec<(u32, f32)>], max_iters: usize) -> Vec<u32
 
 /// k-means déterministe (init k-means++ avec rng seedé), sur vecteurs creux.
 /// Renvoie (assignations, centroïdes).
-pub fn kmeans(vectors: &[SparseVec], k: usize, iters: usize, seed: u64) -> (Vec<usize>, Vec<SparseVec>) {
+///
+/// Les distances centroides↔corpus passent par l'index inversé (`SparseIndex`
+/// local au sous-ensemble) : un passage `O(NNZ)` par centroïde au lieu de n
+/// cosinus allouants. Les règles de départage de l'ancienne version sont
+/// conservées à l'identique (argmax strict en faveur du plus petit index de
+/// centroïde ; rng séquencé pareillement).
+pub fn kmeans(vectors: &[&SparseVec], k: usize, iters: usize, seed: u64) -> (Vec<usize>, Vec<SparseVec>) {
     let n = vectors.len();
     if n == 0 {
         return (vec![], vec![]);
     }
     let k = k.max(1).min(n);
+    let index = SparseIndex::build_refs(vectors);
     let mut rng = StdRng::seed_from_u64(seed);
-    // init k-means++
-    let mut centroids: Vec<SparseVec> = Vec::with_capacity(k);
+    // init k-means++ — `min_dist[i]` = distance minimale de i aux centroïdes
+    // déjà choisis (l'ancien fold initialisait à 1.0 = cos-max distance)
     let first = rng.random_range(0..n);
-    centroids.push(vectors[first].clone());
+    let mut centroids: Vec<SparseVec> = vec![vectors[first].clone()];
+    let mut min_dist: Vec<f32> = vec![1.0; n];
+    let mut weights: Vec<f32> = vec![0.0; n];
     while centroids.len() < k {
-        let mut weights: Vec<f32> = Vec::with_capacity(n);
+        let sims = index.sims_vs_query(&centroids[centroids.len() - 1]);
         let mut total = 0.0f32;
-        for v in vectors {
-            let d = centroids.iter().map(|c| 1.0 - cosine(v, c)).fold(1.0f32, f32::min);
+        for i in 0..n {
+            let d = min_dist[i].min(1.0 - sims[i]);
+            min_dist[i] = d;
             let w = d * d;
-            weights.push(w);
+            weights[i] = w;
             total += w;
         }
         if total < 1e-9 {
@@ -224,20 +230,25 @@ pub fn kmeans(vectors: &[SparseVec], k: usize, iters: usize, seed: u64) -> (Vec<
         centroids.push(vectors[pick].clone());
     }
     let mut assign = vec![0usize; n];
+    let mut new_assign = vec![0usize; n];
+    let mut best_sims = vec![f32::NEG_INFINITY; n];
     for _ in 0..iters {
-        let mut changed = false;
-        for (i, v) in vectors.iter().enumerate() {
-            let mut best = 0usize;
-            let mut best_sim = f32::NEG_INFINITY;
-            for (c, cent) in centroids.iter().enumerate() {
-                let s = cosine(v, cent);
-                if s > best_sim {
-                    best_sim = s;
-                    best = c;
+        // argmax par document : centroïdes parcourus dans l'ordre, `>` strict
+        // → le plus petit index de centroïde gagne les égalités (comme avant)
+        best_sims.fill(f32::NEG_INFINITY);
+        for (c, cent) in centroids.iter().enumerate() {
+            let sims = index.sims_vs_query(cent);
+            for i in 0..n {
+                if sims[i] > best_sims[i] {
+                    best_sims[i] = sims[i];
+                    new_assign[i] = c;
                 }
             }
-            if assign[i] != best {
-                assign[i] = best;
+        }
+        let mut changed = false;
+        for i in 0..n {
+            if new_assign[i] != assign[i] {
+                assign[i] = new_assign[i];
                 changed = true;
             }
         }
@@ -247,7 +258,7 @@ pub fn kmeans(vectors: &[SparseVec], k: usize, iters: usize, seed: u64) -> (Vec<
         for (i, v) in vectors.iter().enumerate() {
             let c = assign[i];
             counts[c] += 1;
-            for (kk, vv) in v {
+            for (kk, vv) in v.iter() {
                 *sums[c].entry(*kk).or_insert(0.0) += vv;
             }
         }
@@ -298,13 +309,18 @@ pub struct LayoutOutput {
     pub clusters: Vec<gu_data_model::ClusterInfo>,
 }
 
-/// Construit l'univers complet. Déterministe pour une même entrée.
-pub fn layout_universe(repos: &[RepoFeatures]) -> LayoutOutput {
-    let n = repos.len();
-    if n == 0 {
-        return LayoutOutput { stars: vec![], galaxies: vec![], clusters: vec![] };
-    }
-    // 1. features TF-IDF + one-hot langage/topics intégrés au texte (tokens pondérés)
+/// Espace de features d'un ensemble de repositories : vecteurs creux TF-IDF
+/// (one-hot langage inclus) et index inversé pour la similarité.
+pub struct FeatureSpace {
+    pub vectors: Vec<SparseVec>,
+    pub index: SparseIndex,
+}
+
+/// Extrait les features (TF-IDF 4 000 tokens + one-hot langage ×2.5) et
+/// construit l'index inversé. Un seul espace partagé entre le graphe de
+/// communautés, le k-means et les relations de similarité : le pipeline ne
+/// reconstruit JAMAIS deux fois le TF-IDF ni le kNN sur les mêmes données.
+pub fn build_feature_space(repos: &[RepoFeatures]) -> FeatureSpace {
     let texts: Vec<String> = repos
         .iter()
         .map(|r| {
@@ -323,10 +339,35 @@ pub fn layout_universe(repos: &[RepoFeatures]) -> LayoutOutput {
             vectors[i].insert(idx, 2.5); // poids fort
         }
     }
+    let index = SparseIndex::build(&vectors);
+    FeatureSpace { vectors, index }
+}
 
-    // 2. graphe + communautés
-    let graph = knn_graph(&vectors, 8, 0.08);
-    let labels = label_propagation(&graph, 24);
+/// Construit l'univers complet. Déterministe pour une même entrée
+/// (= features + graphe kNN unique + layout proprement dit).
+pub fn layout_universe(repos: &[RepoFeatures]) -> LayoutOutput {
+    if repos.is_empty() {
+        return LayoutOutput { stars: vec![], galaxies: vec![], clusters: vec![] };
+    }
+    let space = build_feature_space(repos);
+    let graph = space.index.knn_graph(8, 0.08);
+    layout_graph(repos, &space, &graph)
+}
+
+/// Layout à partir d'un espace de features et d'un graphe kNN DÉJÀ calculés
+/// (partagés avec la persistance des relations — pas de double calcul).
+pub fn layout_graph(
+    repos: &[RepoFeatures],
+    space: &FeatureSpace,
+    graph: &[Vec<(u32, f32)>],
+) -> LayoutOutput {
+    let n = repos.len();
+    if n == 0 {
+        return LayoutOutput { stars: vec![], galaxies: vec![], clusters: vec![] };
+    }
+    let vectors = &space.vectors;
+    // communautés
+    let labels = label_propagation(graph, 24);
 
     // regroupe et renumérote les communautés par taille décroissante
     let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
@@ -339,7 +380,7 @@ pub fn layout_universe(repos: &[RepoFeatures]) -> LayoutOutput {
     // fusionne les micro-communautés (< 0.2% ou < 3 repos) dans la plus grosse
     let big = comms[0].1.len();
     let mut merged: Vec<(CommunityId, Vec<usize>)> = Vec::new();
-    for (lid, members) in comms {
+    for (_lid, members) in comms {
         if members.len() >= 3 && (members.len() as f64) >= (n as f64) * 0.002 {
             merged.push((merged.len() as CommunityId, members));
         } else if !merged.is_empty() {
@@ -369,9 +410,9 @@ pub fn layout_universe(repos: &[RepoFeatures]) -> LayoutOutput {
             + UNIVERSE_HALF_EXTENT * 0.012;
         let shape = pick_shape(*cid, count);
         let k = ((count as f64).sqrt() / 2.2).ceil().clamp(1.0, 48.0) as usize;
-        let sub_vecs: Vec<SparseVec> = members.iter().map(|&i| vectors[i].clone()).collect();
+        let sub_vecs: Vec<&SparseVec> = members.iter().map(|&i| &vectors[i]).collect();
         let seed = hash64(repos[members[0]].id);
-        let (assign, centroids) = kmeans(&sub_vecs, k, 30, seed);
+        let (assign, _centroids) = kmeans(&sub_vecs, k, 30, seed);
 
         // centroïdes d'amas en spirale autour du centre de galaxie
         let arms = match shape {
@@ -383,8 +424,6 @@ pub fn layout_universe(repos: &[RepoFeatures]) -> LayoutOutput {
         for (local_i, &c) in assign.iter().enumerate() {
             cluster_groups.entry(c).or_default().push(members[local_i]);
         }
-        let ncl = cluster_groups.len();
-        let golden = std::f64::consts::PI * (3.0 - 5.0f64.sqrt());
         let mut sorted_clusters: Vec<(usize, Vec<usize>)> = cluster_groups.into_iter().collect();
         sorted_clusters.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
 
@@ -750,10 +789,28 @@ mod tests {
         a.insert(0u32, 1.0f32);
         let mut b = HashMap::new();
         b.insert(1u32, 1.0f32);
-        let vecs = vec![a.clone(), a.clone(), a.clone(), b.clone(), b.clone(), b.clone()];
+        let vecs: Vec<&SparseVec> = vec![&a, &a, &a, &b, &b, &b];
         let (assign, _) = kmeans(&vecs, 2, 10, 42);
         assert_eq!(assign[0], assign[1]);
         assert_eq!(assign[3], assign[4]);
         assert_ne!(assign[0], assign[3]);
+    }
+
+    #[test]
+    fn layout_graph_reutilise_le_meme_graphe_que_layout_universe() {
+        // le pipeline persiste les relations depuis LE MÊME graphe que celui
+        // des communautés : layout_graph doit accepter un graphe externe et
+        // produire exactement le même résultat que layout_universe.
+        let repos = synth_repos();
+        let space = build_feature_space(&repos);
+        let graph = space.index.knn_graph(8, 0.08);
+        let via_split = layout_graph(&repos, &space, &graph);
+        let direct = layout_universe(&repos);
+        for (a, b) in via_split.stars.iter().zip(&direct.stars) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.pos, b.pos, "position différente entre les deux chemins");
+            assert_eq!(a.community, b.community);
+        }
+        assert_eq!(via_split.galaxies.len(), direct.galaxies.len());
     }
 }

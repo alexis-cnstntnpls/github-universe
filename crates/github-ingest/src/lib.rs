@@ -14,7 +14,7 @@ pub mod gharchive;
 pub mod pipeline;
 pub mod rest;
 
-pub use pipeline::{run_enrich, run_layout, run_score};
+pub use pipeline::{run_enrich, EnrichOptions, EnrichReport, run_layout, run_score};
 
 /// Calcule le score d'activité 0..1 à partir des compteurs horaires récents.
 /// Pondération réelle : un star vaut plus qu'un push, etc. — normalisé par log.

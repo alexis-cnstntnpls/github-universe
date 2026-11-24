@@ -50,9 +50,6 @@ export default function Home({ gpuInfo, loading, loadMsg, stats, meta, onEnter }
     }, 600);
   };
 
-  const totalRepos = stats?.repos_indexed ?? meta?.total_repos;
-  const totalStars = stats?.stars_total ?? meta?.total_stars;
-
   return (
     <div className="home">
       <div className="home-card">
@@ -91,11 +88,31 @@ export default function Home({ gpuInfo, loading, loadMsg, stats, meta, onEnter }
         </button>
 
         <div className="home-stats">
-          {totalRepos !== undefined && totalRepos !== null ? (
+          {stats ? (
             <>
-              <div><b>{fmt(totalRepos)}</b><span>repositories indexés</span></div>
-              <div><b>{fmt(totalStars ?? 0)}</b><span>étoiles cumulées</span></div>
-              {stats && <div><b>{fmt(stats.events_processed)}</b><span>événements traités</span></div>}
+              <div>
+                <b>{fmt(stats.population?.positioned ?? stats.repos_indexed)}</b>
+                <span>repos dans l’univers</span>
+              </div>
+              <div>
+                <b>{fmt(stats.population?.enriched ?? 0)}</b>
+                <span>repos enrichis (API GitHub)</span>
+              </div>
+              <div>
+                <b>{fmt(stats.population?.observed ?? stats.repos_indexed)}</b>
+                <span>repos observés (GH Archive)</span>
+              </div>
+              {stats.events_processed > 0 && (
+                <div>
+                  <b>{fmt(stats.events_processed)}</b>
+                  <span>événements traités</span>
+                </div>
+              )}
+            </>
+          ) : meta ? (
+            <>
+              <div><b>{fmt(meta.total_repos)}</b><span>repos dans l’univers</span></div>
+              <div><b>{fmt(meta.total_stars)}</b><span>étoiles cumulées</span></div>
             </>
           ) : (
             <div className="dim">Statistiques globales indisponibles (backend non connecté)</div>
