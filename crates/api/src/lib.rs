@@ -19,8 +19,8 @@ use axum::{
 };
 use gu_data_model::wire::{RegionTile, WireAgg, WireLink, WireStar};
 use gu_data_model::{
-    language_color, language_id, GlobalStats, LangCount, RepoDetail, RepoRelation, SearchHit,
-    SimilarRepo, UniverseMeta, GalaxyInfo, RelationKind,
+    language_color, language_id, DataCoverage, GlobalStats, LangCount, RepoDetail, RepoRelation,
+    SearchHit, SimilarRepo, UniverseMeta, GalaxyInfo, RelationKind,
 };
 use gu_spatial::NodeCode;
 use serde::Deserialize;
@@ -119,6 +119,61 @@ async fn meta(State(st): State<AppState>) -> Result<Json<UniverseMeta>, StatusCo
 }
 
 // ---------------------------------------------------------------------------
+// Couverture réelle de la collecte GH Archive
+// ---------------------------------------------------------------------------
+
+/// Heures attendues par fenêtre : 24 h = 24 heures, 7 j = 168, 30 j = 720.
+const EXPECTED_H_24H: i64 = 24;
+const EXPECTED_H_7D: i64 = 168;
+const EXPECTED_H_30D: i64 = 720;
+
+/// Mesure la couverture RÉELLE de la collecte : heures distinctes ingérées
+/// par fenêtre. Une fenêtre est « couverte » uniquement si toutes ses heures
+/// y sont présentes — 28 heures dispersées ne couvrent PAS un 7 jours.
+async fn data_coverage(pool: &sqlx::PgPool) -> DataCoverage {
+    let r = sqlx::query(
+        r#"SELECT
+             count(DISTINCT hour)::bigint AS h,
+             min(hour) AS a,
+             max(hour) AS b,
+             count(DISTINCT hour) FILTER (WHERE hour > now() - interval '24 hours')::bigint AS h24,
+             count(DISTINCT hour) FILTER (WHERE hour > now() - interval '7 days')::bigint AS h7,
+             count(DISTINCT hour) FILTER (WHERE hour > now() - interval '30 days')::bigint AS h30
+           FROM repo_events_hourly"#,
+    )
+    .fetch_one(pool)
+    .await;
+    let r = match r {
+        Ok(r) => r,
+        Err(_) => {
+            // base indisponible : aucune fenêtre couverte, aucune heure ingérée
+            return DataCoverage {
+                hours_ingested: 0,
+                first_hour: None,
+                last_hour: None,
+                covered_24h: false,
+                covered_7d: false,
+                covered_30d: false,
+            }
+        }
+    };
+    let h: i64 = r.get("h");
+    let a: Option<chrono::DateTime<chrono::Utc>> = r.get("a");
+    let b: Option<chrono::DateTime<chrono::Utc>> = r.get("b");
+    let h24: i64 = r.get("h24");
+    let h7: i64 = r.get("h7");
+    let h30: i64 = r.get("h30");
+    DataCoverage {
+        hours_ingested: h,
+        first_hour: a.map(|d| d.to_rfc3339()),
+        last_hour: b.map(|d| d.to_rfc3339()),
+        covered_24h: h24 >= EXPECTED_H_24H,
+        covered_7d: h7 >= EXPECTED_H_7D,
+        covered_30d: h30 >= EXPECTED_H_30D,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // /api/stats
 // ---------------------------------------------------------------------------
 
@@ -187,6 +242,14 @@ async fn stats(State(st): State<AppState>) -> Result<Json<GlobalStats>, StatusCo
         })
         .collect();
     let gals = galaxies(State(st.clone())).await.ok().map(|j| j.0).unwrap_or_default();
+    // couverture réelle : ne présente JAMAIS une fenêtre non couverte comme
+    // une tendance 7 j valide
+    let coverage = data_coverage(&st.pool).await;
+    let fastest_growing_7d = if coverage.covered_7d {
+        fastest_growing_7d
+    } else {
+        Vec::new() // fenêtre 7 j non couverte : pas de classement "croissance 7 j"
+    };
     Ok(Json(GlobalStats {
         repos_indexed: row.get::<i64, _>("n") as u64,
         events_processed: events as u64,
@@ -195,6 +258,7 @@ async fn stats(State(st): State<AppState>) -> Result<Json<GlobalStats>, StatusCo
         fastest_growing_7d,
         most_active_24h,
         newest_galaxies: gals,
+        data_coverage: coverage,
     }))
 }
 
@@ -739,6 +803,41 @@ async fn repo_detail(State(st): State<AppState>, Path(id): Path<u64>) -> Result<
         })
         .collect();
 
+    // couverture réelle : les fenêtres non couvertes deviennent None
+    // (le front affiche « non couvert », jamais 0 comme une valeur réelle)
+    let coverage = data_coverage(&st.pool).await;
+    let gate = |covered: bool, v: Option<i32>| if covered { v.map(|v| v as i64) } else { None };
+
+    // Croissance NETTE des stars depuis les snapshots de compteurs GitHub :
+    // signée (peut être négative), requiert 2 observations distinctes dans
+    // la fenêtre de 7 jours.
+    let snap = sqlx::query(
+        r#"SELECT
+             (SELECT stars FROM repo_snapshots WHERE repo_id = $1 ORDER BY observed_at DESC LIMIT 1) AS latest,
+             (SELECT stars FROM repo_snapshots WHERE repo_id = $1 AND observed_at > now() - interval '7 days'
+                ORDER BY observed_at ASC LIMIT 1) AS week_start,
+             (SELECT count(*)::bigint FROM repo_snapshots WHERE repo_id = $1 AND observed_at > now() - interval '7 days') AS n
+           "#,
+    )
+    .bind(id as i64)
+    .fetch_optional(&st.pool)
+    .await
+    .ok()
+    .flatten();
+    let net_growth_7d: Option<i64> = snap.and_then(|s| {
+        let latest: Option<i32> = s.get("latest");
+        let week_start: Option<i32> = s.get("week_start");
+        let n: i64 = s.get("n");
+        if n >= 2 {
+            match (latest, week_start) {
+                (Some(a), Some(b)) => Some(a as i64 - b as i64), // SIGNÉ : peut être négatif
+                _ => None,
+            }
+        } else {
+            None // un seul snapshot : aucune évolution mesurable
+        }
+    });
+
     Ok(Json(RepoDetail {
         id: id,
         name: r.get("name_with_owner"),
@@ -756,9 +855,11 @@ async fn repo_detail(State(st): State<AppState>, Path(id): Path<u64>) -> Result<
         topics,
         homepage: r.get("homepage"),
         license: r.get("license"),
-        growth_24h: r.get::<Option<i32>, _>("stars_gained_24h").map(|v| v as i64),
-        growth_7d: r.get::<Option<i32>, _>("stars_gained_7d").map(|v| v as i64),
-        growth_30d: r.get::<Option<i32>, _>("stars_gained_30d").map(|v| v as i64),
+        growth_24h: gate(coverage.covered_24h, r.get::<Option<i32>, _>("stars_gained_24h")),
+        growth_7d: gate(coverage.covered_7d, r.get::<Option<i32>, _>("stars_gained_7d")),
+        growth_30d: gate(coverage.covered_30d, r.get::<Option<i32>, _>("stars_gained_30d")),
+        net_growth_7d,
+        data_coverage: coverage,
         activity_score: r.get::<Option<f64>, _>("activity_score").map(|v| v as f32),
         pos,
         community: r.get::<Option<i32>, _>("community_id").map(|v| v as u32),

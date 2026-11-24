@@ -444,9 +444,17 @@ pub struct RepoDetail {
     pub topics: Vec<String>,
     pub homepage: Option<String>,
     pub license: Option<String>,
+    /// Nouvelles stars OBSERVÉES via GH Archive sur la fenêtre (>= 0,
+    /// jamais négatif : un unwatch ne produit pas d'événement).
+    /// None = fenêtre NON couverte par la collecte (ne pas afficher 0 !).
     pub growth_24h: Option<i64>,
     pub growth_7d: Option<i64>,
     pub growth_30d: Option<i64>,
+    /// Croissance NETTE des stars entre deux snapshots de compteurs GitHub
+    /// SIGNÉE : peut être négative. None = pas assez de snapshots.
+    pub net_growth_7d: Option<i64>,
+    /// Couverture réelle de la collecte (heures ingérées, fenêtres valables)
+    pub data_coverage: DataCoverage,
     pub activity_score: Option<f32>,
     pub pos: [f64; 3],
     pub community: Option<CommunityId>,
@@ -522,6 +530,25 @@ pub struct GlobalStats {
     pub fastest_growing_7d: Vec<SearchHit>,
     pub most_active_24h: Vec<SearchHit>,
     pub newest_galaxies: Vec<GalaxyInfo>,
+    /// Couverture réelle de la collecte GH Archive : indique quelles fenêtres
+    /// (24 h / 7 j / 30 j) sont réellement calculables.
+    pub data_coverage: DataCoverage,
+}
+
+/// Couverture RÉELLE de la collecte d'événements — jamais de chiffre
+/// présenté comme une fenêtre complète si seules quelques heures sont
+/// ingérées.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DataCoverage {
+    /// heures GH Archive distinctes réellement ingérées
+    pub hours_ingested: i64,
+    /// première / dernière heure ingérée (RFC3339)
+    pub first_hour: Option<String>,
+    pub last_hour: Option<String>,
+    /// fenêtres couvertes : toutes les heures attendues y sont présentes
+    pub covered_24h: bool,
+    pub covered_7d: bool,
+    pub covered_30d: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

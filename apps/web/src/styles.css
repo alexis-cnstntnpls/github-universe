@@ -287,3 +287,16 @@ html, body, #root {
   color: rgba(190, 205, 235, 0.85);
   border-color: rgba(160, 180, 220, 0.4);
 }
+
+/* ---- couverture de collecte (fiche repo) : périmètre réel, discret ---- */
+.coverage {
+  margin-top: 10px;
+  padding: 8px 10px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted, #8b949e);
+  background: rgba(139, 148, 158, 0.08);
+  border: 1px solid rgba(139, 148, 158, 0.18);
+  border-radius: 8px;
+  cursor: help;
+}
