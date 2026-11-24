@@ -662,11 +662,10 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
     let mut features: Vec<RepoFeatures> = Vec::with_capacity(rows.len());
     for r in &rows {
         let topics: Vec<String> = serde_json::from_value(r.topics.clone()).unwrap_or_default();
-        let text = format!(
-            "{} {} {}",
+        let text = gu_universe::compose_text(
             r.description.as_deref().unwrap_or(""),
-            r.readme_excerpt.as_deref().unwrap_or(""),
-            topics.join(" ")
+            r.readme_excerpt.as_deref(),
+            &topics,
         );
         let events_24h = (r.pushes_24h.unwrap_or(0) as i64 + r.stars_gained_24h.unwrap_or(0) as i64) as u64;
         features.push(RepoFeatures {
@@ -701,14 +700,15 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         let hex = format!("#{:02x}{:02x}{:02x}", g.color[0], g.color[1], g.color[2]);
         let shape = format!("{:?}", g.shape).to_lowercase();
         sqlx::query(
-            "INSERT INTO communities (id, name, color, center, radius, shape, repo_count, basis_u, basis_v, basis_n)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-             ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, color=EXCLUDED.color, center=EXCLUDED.center,
+            "INSERT INTO communities (id, name, keywords, color, center, radius, shape, repo_count, basis_u, basis_v, basis_n)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+             ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, keywords=EXCLUDED.keywords, color=EXCLUDED.color, center=EXCLUDED.center,
                radius=EXCLUDED.radius, shape=EXCLUDED.shape, repo_count=EXCLUDED.repo_count,
                basis_u=EXCLUDED.basis_u, basis_v=EXCLUDED.basis_v, basis_n=EXCLUDED.basis_n",
         )
         .bind(g.id as i32)
         .bind(&g.label)
+        .bind(&g.keywords)
         .bind(hex)
         .bind(&g.centroid)
         .bind(g.radius)

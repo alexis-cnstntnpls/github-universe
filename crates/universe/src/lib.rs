@@ -28,34 +28,243 @@ pub use index::SparseIndex;
 // Tokenisation + TF-IDF
 // ---------------------------------------------------------------------------
 
+/// Acronymes / noms de langages courts préservés malgré leur taille (< 3) :
+/// les laisser filtrer par la règle de longueur détruirait C, Go, R, AI, ML…
+/// (audit : « préserver C, C++, C#, Go, R, AI, ML, IoT »).
+const PROTECTED_SHORT: &[&str] = &[
+    "c", "go", "r", "ai", "ml", "js", "ts", "ui", "ux", "os", "db", "ci", "cd", "io", "ar", "vr",
+    "2d", "3d", "gc", "gpt", "llm",
+];
+
+/// Termes techniques NON DISCRIMINANTS : fourre-tout GitHub qui polluaient les
+/// communautés (galaxies « code », « plus », « https », « awesome »,
+/// « learning »…). Ils restent parfaitement autorisés dans les textes — on
+/// les ignore simplement comme features et comme étiquettes.
+const TECH_STOP: &[&str] = &[
+    // web / url
+    "http", "https", "www", "com", "org",
+    // fourre-tout parcours GitHub
+    "code", "coding", "awesome", "skills", "superpowers", "hacktoberfest", "plus",
+    "list", "lists", "curated", "collection", "collections", "resource", "resources",
+    "guide", "guides", "tutorial", "tutorials", "course", "courses", "learning", "learn",
+    "roadmap", "interview", "education", "study", "challenge",
+    // boilerplate readme
+    "readme", "changelog", "license", "licensed", "licence", "copyright", "spdx", "mit", "bsd",
+    "apache", "gpl", "mozilla", "unlicense",
+    "install", "installation", "installed", "getting", "started", "quickstart",
+    "usage", "overview", "introduction", "features", "feature",
+    "documentation", "docs", "doc", "reference", "wiki", "faq",
+    "example", "examples", "sample", "samples", "demo", "demos", "snippet", "snippets",
+    "build", "building", "built",
+    "project", "projects", "repository", "repos", "repo", "opensource", "source",
+    "contributors", "contributing", "maintained", "maintainers", "community", "version",
+    "release", "releases",
+    // auto-descriptions trop génériques (X is a library for Y)
+    "simple", "basic", "easy", "lightweight", "fast", "modern", "powerful",
+    "tool", "tools", "toolkit", "toolbox", "library", "libraries", "framework", "frameworks",
+    "application", "applications", "app", "apps", "software", "package", "packages", "module",
+    "engine", "platform", "solution", "general", "purpose",
+];
+
+/// Normalisation AVANT le split alphanumérique : les noms techniques à
+/// caractères spéciaux seraient autrement pulvérisés (« C++ » → «c »).
+const NORMALIZE_TECH: &[(&str, &str)] = &[
+    ("c++", " cpp "),
+    ("c#", " csharp "),
+    ("f#", " fsharp "),
+    ("objective-c", "objectivec "),
+    ("node.js", " nodejs "),
+    ("next.js", " nextjs "),
+    ("nuxt.js", " nuxtjs "),
+    ("vue.js", " vuejs "),
+    ("react.js", " reactjs "),
+    ("three.js", " threejs "),
+    ("d3.js", " d3js "),
+    ("express.js", " expressjs "),
+    ("asp.net", " aspnet "),
+];
+
+/// Nettoie un README Markdown pour l'extraction de features : supprime le
+/// bruit structurel (badges, fences de code, URLs, tableaux, licences) qui
+/// fabrique des « communautés de boilerplate » plutôt que des communautés
+/// technologiques. Le CONTENU n'est pas inventé : on ne garde que le texte
+/// réel de l'auteur, débarassé de son habillage.
+pub fn clean_readme(readme: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for raw in readme.lines() {
+        let t = raw.trim();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || t.is_empty() {
+            continue;
+        }
+        // badges / images / logos shields.io (lignes de balisage, pas de prose)
+        if (t.starts_with("![") || t.starts_with("[![") || t.starts_with("[badge"))
+            && (t.contains("http") || t.contains("shields"))
+        {
+            continue;
+        }
+        if t.contains("img.shields.io") || t.contains("badge.svg") {
+            continue;
+        }
+        // tableaux markdown
+        if t.starts_with('|') {
+            continue;
+        }
+        // html inline (badges alt)
+        if t.starts_with('<') && t.contains("http") && t.ends_with('>') {
+            continue;
+        }
+        // blocs de licence / copyright : le MOINTE mention de licence dans
+        // une ligne README est du boilerplate juridique, pas une feature
+        let low = t.to_lowercase();
+        if low.contains("license") || low.contains("licence") || low.contains("copyright") {
+            continue;
+        }
+        let mut l = t.to_string();
+        // liens markdown [texte](url) → texte
+        loop {
+            let Some(start) = l.find('[') else { break };
+            let Some(open) = l[start..].find("](") else { break };
+            let Some(end_rel) = l[start + open + 2..].find(')') else { break };
+            let text = l[start + 1..start + open].to_string();
+            l = format!("{}{}{}", &l[..start], text, &l[start + open + 3 + end_rel..]);
+            if l.find('[').is_none() {
+                break;
+            }
+        }
+        // urls brutes → rien
+        l = l
+            .split_whitespace()
+            .filter(|w| {
+                let w = w.trim_matches(|c: char| c.is_ascii_punctuation());
+                !(w.starts_with("http://") || w.starts_with("https://") || w.starts_with("www."))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        // balisage restant : titres, emphase, citations, tirets de listes
+        let l = l.trim_start_matches('#');
+        let l: String = l
+            .chars()
+            .map(|c| match c { '*' | '_' | '`' | '~' | '>' | '|' => ' ', c => c })
+            .collect();
+        let l = l.trim().to_string();
+        if l.chars().any(|c| c.is_alphanumeric()) {
+            out.push(l);
+        }
+    }
+    out.join("\n")
+}
+
+/// Normalisation des termes techniques dans un texte MINUSCULE.
+/// Appliquée avant le split : les remplacements sont bordés d'espaces pour ne
+/// pas fusionner avec les mots adjacents. « .net » est traité à part avec des
+/// bornes de mot : sans cela « exemple.net » deviendrait un faux « dotnet ».
+fn normalize_tech(lower: &str) -> String {
+    let mut s = lower.to_string();
+    for (from, to) in NORMALIZE_TECH {
+        s = s.replace(from, to);
+    }
+    // « .net » autonome (précédé d'un début/blank, suivi d'un blank/fin) :
+    // « .NET » Microsoft, pas « monsite.net »
+    let bytes_s = s.clone();
+    let mut out = String::with_capacity(s.len());
+    let bytes: Vec<char> = bytes_s.chars().collect();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == '.'
+            && i + 3 <= bytes.len()
+            && bytes[i + 1] == 'n'
+            && bytes[i + 2] == 'e'
+            && bytes[i + 3] == 't'
+            && (i == 0 || !bytes[i - 1].is_alphanumeric())
+            && (i + 4 >= bytes.len() || !bytes[i + 4].is_alphanumeric())
+        {
+            out.push_str(" dotnet ");
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Tokenise un texte (minuscules, alphanum, filtre stop-words basique).
+/// Les noms techniques à caractères spéciaux sont normalisés d'abord
+/// (« C++ » → cpp), et les acronymes courts utiles (c, go, r, ai, ml, ci…)
+/// sont préservés malgré la règle des 3 caractères.
 pub fn tokenize(text: &str) -> Vec<String> {
     const STOP: &[&str] = &[
         "the", "a", "an", "and", "or", "of", "to", "in", "for", "on", "with", "is", "are", "be",
         "by", "at", "as", "it", "this", "that", "from", "your", "you", "we", "our", "not", "can",
         "using", "use", "used", "via", "based",
     ];
+    let normalized = normalize_tech(&text.to_lowercase());
     let mut out = Vec::new();
     let mut cur = String::new();
-    for ch in text.chars() {
+    for ch in normalized.chars() {
         if ch.is_alphanumeric() {
             cur.push(ch.to_ascii_lowercase());
         } else if !cur.is_empty() {
-            if cur.len() >= 3 && !STOP.contains(&cur.as_str()) {
-                out.push(std::mem::take(&mut cur));
-            } else {
-                cur.clear();
-            }
+            push_token(std::mem::take(&mut cur), &mut out, STOP);
         }
     }
-    if cur.len() >= 3 && !STOP.contains(&cur.as_str()) {
-        out.push(cur);
+    if !cur.is_empty() {
+        push_token(cur, &mut out, STOP);
     }
     out
 }
 
+/// Applique les règles de conservation d'un mot : longueurs, stopwords
+/// anglais, stopwords techniques GitHub, acronymes courts protégés.
+fn push_token(tok: String, out: &mut Vec<String>, stop: &[&str]) {
+    let kept = PROTECTED_SHORT.contains(&tok.as_str())
+        || (tok.len() >= 3 && !stop.contains(&tok.as_str()) && !TECH_STOP.contains(&tok.as_str()));
+    if kept {
+        out.push(tok);
+    }
+}
+
 /// Vecteur creux TF-IDF : (index vocabulaire, poids).
 pub type SparseVec = HashMap<u32, f32>;
+
+/// Construction pondérée des features textuelles d'un repository (audit §3.1) :
+/// la description et les topics sont des signaux DÉLIBÉRÉS et nets, le README
+/// un signal riche mais bruité — d'où des canaux séparés et pondérés
+/// (description ×3, topics ×4, README nettoyé ×1). La pondération forte du
+/// langage principal reste portée par les dimensions one-hot en aval.
+pub fn compose_text(description: &str, readme: Option<&str>, topics: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(8);
+    let d = description.trim();
+    if !d.is_empty() {
+        for _ in 0..3 {
+            parts.push(d.to_string());
+        }
+    }
+    let t = topics
+        .iter()
+        .map(|x| x.trim())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.replace(['-', '_'], " "))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !t.trim().is_empty() {
+        for _ in 0..4 {
+            parts.push(t.clone());
+        }
+    }
+    if let Some(r) = readme {
+        let c = clean_readme(r);
+        if !c.trim().is_empty() {
+            parts.push(c);
+        }
+    }
+    parts.join(" ")
+}
 
 /// Construit le vocabulaire (tokens les plus fréquents) et les vecteurs TF-IDF.
 pub struct Tfidf {
@@ -435,7 +644,32 @@ pub fn layout_graph(
             .unwrap_or([0x8a, 0x8f, 0x98]);
         // keywords = tokens les plus fréquents des membres (hors stop)
         let keywords = top_keywords(repos, members, 6);
-        let label = keywords.first().cloned().unwrap_or_else(|| format!("communauté {}", cid));
+        // étiquette : DOMAINE technologique (taxonomie) + sous-thème
+        // discriminant, ou le mot-clé découvert si l'affiliation est faible —
+        // les communautés émergentes gardent leur identité propre.
+        let kw_label = capitalized(&keywords.first().cloned().unwrap_or_else(|| format!("communauté {cid}")));
+        let label = match domain_of(repos, members) {
+            Some((domain, _, _)) => {
+                // sous-thème : premier mot-clé NON-signature du domaine
+                // (« Intelligence artificielle — claude » et non « — ai »)
+                let sigs: &[&str] = DOMAINS
+                    .iter()
+                    .find(|(n, _)| *n == domain)
+                    .map(|(_, s)| *s)
+                    .unwrap_or(&[]);
+                let sub = keywords
+                    .iter()
+                    .find(|k| !sigs.contains(&k.as_str()))
+                    .cloned()
+                    .unwrap_or_default();
+                if sub.is_empty() {
+                    domain.to_string()
+                } else {
+                    format!("{domain} — {sub}")
+                }
+            }
+            None => kw_label,
+        };
 
         let mut galaxy_activity = 0.0f32;
         // base inclinée du disque de la galaxie (attitude 3D déterministe)
@@ -520,7 +754,7 @@ pub fn layout_graph(
         galaxies_out.push(gu_data_model::GalaxyInfo {
             id: *cid,
             label,
-            keywords,
+            keywords: keywords.clone(),
             color,
             centroid: [center.x, center.y, center.z],
             radius: galaxy_radius,
@@ -537,6 +771,35 @@ pub fn layout_graph(
         });
     }
 
+    // dédoublonnage déterministe des étiquettes : deux communautés du même
+    // domaine doivent rester distinguables — le suffixe parcourt les
+    // mots-clés jusqu'à trouver une étiquette réellement libre
+    let mut taken: HashSet<String> = HashSet::new();
+    for g in &mut galaxies_out {
+        if taken.insert(g.label.clone()) {
+            continue;
+        }
+        let mut renamed = false;
+        for kw in g.keywords.iter().skip(1) {
+            let cand = format!("{} · {}", g.label, kw);
+            if taken.insert(cand.clone()) {
+                g.label = cand;
+                renamed = true;
+                break;
+            }
+        }
+        if !renamed {
+            let mut n = 2usize;
+            loop {
+                let cand = format!("{} · n°{n}", g.label);
+                if taken.insert(cand.clone()) {
+                    g.label = cand;
+                    break;
+                }
+                n += 1;
+            }
+        }
+    }
     LayoutOutput { stars: stars_out, galaxies: galaxies_out, clusters: clusters_out }
 }
 
@@ -611,6 +874,117 @@ fn pick_shape(id: CommunityId, count: usize) -> GalaxyShape {
 fn clamp_to_universe(p: DVec3) -> [f64; 3] {
     let h = UNIVERSE_HALF_EXTENT * 0.999;
     [p.x.clamp(-h, h), p.y.clamp(-h, h), p.z.clamp(-h, h)]
+}
+
+/// Taxonomie des domaines technologiques : chaque domaine possède un jeu de
+/// tokens signatures. Le NOM des communautés auto-détectées est choisi dans
+/// cette taxonomie (base sémantique de l'audit, pas une liste figée : les
+/// communautés restent DÉTECTÉES dans les données, seules leurs étiquettes
+/// deviennent lisibles). Une communauté sans affiliation nette garde son
+/// étiquette découverte (communautés émergentes).
+const DOMAINS: &[(&str, &[&str])] = &[
+    ("Intelligence artificielle", &[
+        "ai", "ml", "llm", "gpt", "neural", "deep", "training", "inference", "model", "models",
+        "transformers", "pytorch", "tensorflow", "onnx", "keras", "vision", "nlp", "embeddings",
+        "agents", "agent", "rag", "diffusion", "datasets", "jupyter",  "machine",
+    ]),
+    ("Développement web", &[
+        "web", "javascript", "typescript", "html", "css", "react", "reactjs", "vue", "vuejs",
+        "angular", "svelte", "frontend", "nodejs", "nextjs", "nuxtjs", "vite", "webpack",
+        "browser", "spa", "tailwind", "bootstrap", "wasm", "server-side", "webgl",
+    ]),
+    ("Backend & API", &[
+        "api", "rest", "graphql", "gql", "grpc", "backend", "microservices", "server", "http",
+        "endpoint", "bff", "openapi", "swagger", "webhooks", "json", "ddd",
+    ]),
+    ("Systèmes & langages", &[
+        "rust", "cpp", "csharp", "compiler", "kernel", "linux", "memory", "allocator", "driver",
+        "performance", "asm", "systems", "gc", "interpreter", "syntax", "runtime", "zig", "cpp",
+    ]),
+    ("Cybersécurité", &[
+        "security", "pentest", "cve", "exploit", "malware", "vulnerability", "vulnerabilities",
+        "ctf", "hacking", "fuzzing", "firewall", "encryption", "tls", "osint", "phishing",
+        "forensics", "reversing",
+    ]),
+    ("DevOps & infrastructure", &[
+        "docker", "kubernetes", "terraform", "ansible", "ci", "monitoring", "cloud", "aws",
+        "azure", "gcp", "devops", "helm", "argocd", "prometheus", "grafana", "nginx", "proxy",
+        "serverless", "sre", "automation", "deployment", "observability",
+    ]),
+    ("Bases de données", &[
+        "sql", "database", "postgres", "postgresql", "mysql", "redis", "sqlite", "mongodb",
+        "analytics", "olap", "warehouse", "db", "query", "index", "migration", "postgres",
+    ]),
+    ("Développement de jeux", &[
+        "game", "gamedev", "unity", "unreal", "godot", "games", "sprite", "raylib", "bevy",
+        "pygame", "opengl", "vulkan", "voxel", "shaders", "rpg", "gameplay",
+    ]),
+    ("Mobile", &[
+        "android", "swift", "kotlin", "react-native", "expo", "mobile", "apk", "xcode",
+        "swiftui", "flutter", "ios", "storekit",
+    ]),
+    ("Robotique & IoT", &[
+        "iot", "robot", "robotics", "arduino", "raspberry", "sensor", "mqtt", "embedded",
+        "firmware", "esp32", "raspberrypi", "ros", "actuator", "telemetry",
+    ]),
+    ("Sciences & recherche", &[
+        "science", "physics", "simulation", "research", "paper", "quantum", "math", "mathematics",
+        "statistics", "notebook", "scientific", "bioinformatics", "astronomy", "climate",
+        "genomics", "numerical", "computing",
+    ]),
+    ("Outils de développement", &[
+        "cli", "editor", "terminal", "shell", "vim", "git", "github", "lint", "linter", "devtools",
+        "debugger", "productivity", "tooling", "snippets", "keyboard", "themes", "dotfiles",
+        "automation", "scaffolding", "formatters",
+    ]),
+    ("Design", &[
+        "design", "ui", "ux", "figma", "font", "icons", "theme", "prototyping", "typography",
+        "palette", "css", "animations", "illustration", "graphic", "wireframe", "halo",
+    ]),
+];
+
+/// Affiliation d'une communauté à un domaine : compte les membres dont les
+/// tokens de texte/one-hot rencontrent la liste de signatures. Renvoie le
+/// domaine majoritaire si au moins `min_ratio` des membres y touchent.
+fn domain_of(repos: &[RepoFeatures], members: &[usize]) -> Option<(&'static str, f32, usize)> {
+    if members.is_empty() {
+        return None;
+    }
+    // tokens par membre, mis en cache pour le passage domaine-par-domaine
+    let toks: Vec<std::collections::HashSet<String>> = members
+        .iter()
+        .map(|&i| tokenize(&repos[i].text).into_iter().collect())
+        .collect();
+    let mut best: Option<(&'static str, f32, usize)> = None;
+    for (name, signatures) in DOMAINS {
+        let sigs: std::collections::HashSet<&str> = signatures.iter().copied().collect();
+        let hits = toks
+            .iter()
+            .filter(|t| t.iter().any(|k| sigs.contains(k.as_str())))
+            .count();
+        if hits == 0 {
+            continue;
+        }
+        let ratio = hits as f32 / members.len() as f32;
+        // départage : ratio, puis nombre de hits, puis ordre du domaine
+        let take = match best {
+            Some((_, br, bh)) => ratio > br || (ratio == br && hits > bh),
+            None => true,
+        };
+        if take && ratio >= 0.30 {
+            best = Some((name, ratio, hits));
+        }
+    }
+    best
+}
+
+/// Met en majusculeinitiale un label (labelisation lisible même sans domaine).
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
 }
 
 fn dominant_language(repos: &[RepoFeatures], members: &[usize]) -> Vec<(String, u64)> {
@@ -725,11 +1099,90 @@ mod tests {
     }
 
     #[test]
-    fn tokenize_filters_stopwords() {
+    fn tokenize_filtre_stopwords() {
         let t = tokenize("The quick brown fox and the lazy dog");
         assert!(t.contains(&"quick".to_string()));
         assert!(!t.contains(&"the".to_string()));
         assert!(!t.contains(&"and".to_string()));
+    }
+
+    #[test]
+    fn tokenize_preserve_acronymes_et_langages() {
+        let t = tokenize("A C++ library for C# with node.js and .NET, for AI/ML in Go and R");
+        assert!(t.contains(&"cpp".to_string()), "C++ normalisé : {t:?}");
+        assert!(t.contains(&"csharp".to_string()));
+        assert!(t.contains(&"nodejs".to_string()));
+        assert!(t.contains(&"dotnet".to_string()));
+        assert!(t.contains(&"ai".to_string()), "AI court préservé : {t:?}");
+        assert!(t.contains(&"ml".to_string()));
+        assert!(t.contains(&"go".to_string()), "Go court préservé : {t:?}");
+        assert!(t.contains(&"r".to_string()), "R court préservé : {t:?}");
+        // « library »/« for » : stopwords techniques et anglais → absents
+        assert!(!t.contains(&"library".to_string()));
+        assert!(!t.contains(&"for".to_string()));
+    }
+
+    #[test]
+    fn tokenize_tue_le_bruit_github() {
+        let t = tokenize("https code plus awesome learning skills repository");
+        for w in ["https", "code", "plus", "awesome", "learning", "skills", "repository"] {
+            assert!(!t.contains(&w.to_string()), "« {w} » doit être filtré : {t:?}");
+        }
+    }
+
+    #[test]
+    fn dotnet_bornes_ne_vire_pas_les_domaines() {
+        let t = tokenize("Built with .NET core, hosted at monsite.net and ASP.NET");
+        assert!(t.contains(&"dotnet".to_string()), "{t:?}");
+        assert!(t.contains(&"aspnet".to_string()));
+        // « monsite.net » ne doit PAS produire un dotnet parasite
+        assert_eq!(t.iter().filter(|x| x.as_str() == "dotnet").count(), 1, "{t:?}");
+    }
+
+    #[test]
+    fn clean_readme_déshabille_sans_tronquer() {
+        let md = r#"# Awesome Project
+[![Build Status](https://img.shields.io/badge/build-passing)](https://example.com)
+A tool to [parse data](https://github.com/x/y) quickly.
+```rust
+let code_sample = "ignored";
+```
+See docs at https://example.com/docs and www.other.org.
+## License
+MIT License - see LICENSE file.
+Copyright 2026 Someone
+"#;
+        let c = clean_readme(md);
+        assert!(c.contains("parse data"), "texte du lien conservé : {c:?}");
+        assert!(c.contains("quickly"), "{c:?}");
+        assert!(!c.contains("shields.io"), "{c:?}");
+        assert!(!c.contains("code_sample"), "fence ignoré : {c:?}");
+        assert!(!c.contains("http"), "{c:?}");
+        assert!(!c.contains("License"), "bloc licence ignoré : {c:?}");
+        assert!(!c.contains("Copyright"), "{c:?}");
+        // le TITRE du projet est du texte légitime, il doit être conservé
+        assert!(c.contains("Project"), "titre conservé : {c:?}");
+        assert!(c.contains("parse data quickly") || c.contains("parse data quickly."), "soudure du lien corrigée : {c:?}");
+    }
+
+    #[test]
+    fn compose_text_ponderee_par_canaux() {
+        let topics = vec!["machine-learning".to_string(), "llm".to_string()];
+        let t = compose_text("réel", None, &topics);
+        let count = |needle: &str| t.split_whitespace().filter(|w| *w == needle).count();
+        // description ×3
+        assert_eq!(count("réel"), 3);
+        // topics ×4, séparateurs normalisés en espaces
+        assert_eq!(count("machine"), 4);
+        assert_eq!(count("learning"), 4);
+        assert_eq!(count("llm") >= 4, true);
+        // readme nettoyé ×1
+        let readme = "*Stars: 1k*\n\n```js\nbad()\n```\nReal prose about tensors.\n";
+        let t2 = compose_text("réel", Some(readme), &topics);
+        assert!(t2.contains("prose"));
+        assert!(t2.contains("tensors"));
+        assert!(!t2.contains("bad()"), "{t2:?}");
+        assert!(!t2.contains("*"), "les marqueurs d'emphase disparaissent : {t2:?}");
     }
 
     #[test]
@@ -759,6 +1212,46 @@ mod tests {
             let ls: HashSet<u32> = labels[blob * 40..(blob + 1) * 40].iter().cloned().collect();
             assert!(ls.len() <= 2, "blob {blob} trop dispersé: {ls:?}");
         }
+    }
+
+    #[test]
+    fn galaxies_nommees_par_domaine() {
+        let repos = synth_repos();
+        let out = layout_universe(&repos);
+        assert!(!out.galaxies.is_empty());
+        // aucun garbage-token de l'audit comme étiquette
+        for g in &out.galaxies {
+            for w in ["code", "plus", "https", "awesome", "learning", "skills"] {
+                assert_ne!(g.label, w, "étiquette inacceptable : {w}");
+            }
+        }
+        // les trois blobs synthétiques doivent porter leur DOMAINE
+        let labels = out.galaxies.iter().map(|g| g.label.as_str()).collect::<Vec<_>>();
+        let has = |frag: &str| labels.iter().any(|l| l.starts_with(frag));
+        assert!(has("Intelligence artificielle"), "domains: {labels:?}");
+        assert!(has("Développement web"), "domains: {labels:?}");
+        assert!(has("Bases de données"), "domains: {labels:?}");
+        // dédoublonnage : étiquettes toutes distinctes
+        let mut uniq = labels.clone();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), labels.len(), "doublons d'étiquettes : {labels:?}");
+        // les mots-clés sont exposés pour l'affichage
+        for g in &out.galaxies {
+            assert!(!g.keywords.is_empty(), "keywords vides pour {g:?}");
+        }
+    }
+
+    #[test]
+    fn domain_of_affilie_correctement() {
+        let repos = synth_repos();
+        // blob 0 = IA (0..40), blob 2 = bases de données (80..120)
+        let ai = domain_of(&repos, &(0..40).collect::<Vec<_>>());
+        assert_eq!(ai.map(|(d, _, _)| d), Some("Intelligence artificielle"));
+        let db = domain_of(&repos, &(80..120).collect::<Vec<_>>());
+        assert_eq!(db.map(|(d, _, _)| d), Some("Bases de données"));
+        // membres vides : aucune affiliation
+        assert!(domain_of(&repos, &[]).is_none());
     }
 
     #[test]

@@ -473,7 +473,7 @@ fn r2id(r: &sqlx::postgres::PgRow) -> i32 { r.get("id") }
 // ---------------------------------------------------------------------------
 
 async fn galaxies(State(st): State<AppState>) -> Result<Json<Vec<GalaxyInfo>>, StatusCode> {
-    let rows = sqlx::query("SELECT id, name, color, center, radius, shape, repo_count, basis_u, basis_v, basis_n FROM communities ORDER BY repo_count DESC")
+    let rows = sqlx::query("SELECT id, name, keywords, color, center, radius, shape, repo_count, basis_u, basis_v, basis_n FROM communities ORDER BY repo_count DESC")
         .fetch_all(&st.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -495,7 +495,7 @@ async fn galaxies(State(st): State<AppState>) -> Result<Json<Vec<GalaxyInfo>>, S
         out.push(GalaxyInfo {
             id: r.get::<i32, _>("id") as u32,
             label: r.get("name"),
-            keywords: vec![],
+            keywords: r.try_get::<Vec<String>, _>("keywords").unwrap_or_default(),
             color,
             centroid: r.get::<Vec<f64>, _>("center").try_into().unwrap_or([0.0; 3]),
             radius: r.get("radius"),
