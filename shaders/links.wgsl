@@ -17,6 +17,7 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
+    focus: vec4<f32>,    // xyz = centre monde de la galaxie isolée, w = rayon (0 = off)
 };
 
 struct TileU {
@@ -32,6 +33,7 @@ struct TileU {
 struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) w: f32,
+    @location(1) focus_fade: f32,
 };
 
 @vertex
@@ -41,12 +43,22 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     var out: VOut;
     out.clip = G.view_proj * vec4<f32>(world, 1.0);
     out.w = v.w;
+    out.focus_fade = 1.0;
+    if (G.focus.w > 0.0) {
+        // vue galaxie isolée : les relations du reste de l'univers disparaissent
+        let world_abs = G.cam_pos.xyz + world;
+        let fr = G.focus.w;
+        out.focus_fade = 1.0 - smoothstep(fr, fr * 1.08, length(world_abs - G.focus.xyz));
+        if (out.focus_fade <= 0.02) {
+            out.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
+        }
+    }
     return out;
 }
 
 @fragment
 fn fs(in: VOut) -> @location(0) vec4<f32> {
     // bleu-violet très pâle, atténué
-    let a = 0.10 * clamp(in.w, 0.0, 1.0);
+    let a = 0.10 * clamp(in.w, 0.0, 1.0) * in.focus_fade;
     return vec4<f32>(vec3<f32>(0.45, 0.55, 0.95) * a, 1.0);
 }

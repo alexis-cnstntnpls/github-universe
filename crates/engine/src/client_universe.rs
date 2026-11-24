@@ -735,6 +735,7 @@ impl ClientUniverse {
         height: f32,
         proj_scale: f32,
         star_scale: f32,
+        focus: Option<([f64; 3], f64)>,
     ) -> Option<ScreenPick> {
         let mut best_d2 = PICK_RADIUS_PX * PICK_RADIUS_PX;
         let mut best: Option<(RepoId, [f64; 3], f32, f32)> = None; // id, pos, size bonus, sx
@@ -748,6 +749,13 @@ impl ClientUniverse {
                     tile.anchor[1] + s.pos[1] as f64,
                     tile.anchor[2] + s.pos[2] as f64,
                 ];
+                // vue galaxie isolée : les étoiles masquées au rendu ne sont
+                // pas cliquables (picking et rendu partagent la visibilité)
+                if let Some((fc, fr)) = focus {
+                    if (DVec3::from(world) - DVec3::from(fc)).length() > fr * 1.05 {
+                        continue;
+                    }
+                }
                 let rel = (DVec3::from(world) - cam_pos).as_vec3();
                 let Some((sx, sy, _)) = gu_spatial::project(rel, view_proj, width, height) else { continue };
                 let dx = sx - px;
@@ -767,6 +775,12 @@ impl ClientUniverse {
         let mut best_g: Option<(usize, [f64; 3], f32, f32)> = None; // idx, centroid, radius, dist
         let mut best_gd = f32::MAX;
         for (gi, g) in self.galaxies.iter().enumerate() {
+            // vue isolée : les galaxies masquées ne sont pas cliquables
+            if let Some((fc, fr)) = focus {
+                if (DVec3::from(g.centroid) - DVec3::from(fc)).length() > fr * 1.05 {
+                    continue;
+                }
+            }
             let rel = (DVec3::from(g.centroid) - cam_pos).as_vec3();
             let dist = rel.length().max(1.0);
             let screen_r = g.radius as f32 * proj_scale / dist as f32;
@@ -847,7 +861,11 @@ impl ClientUniverse {
         budget: usize,
         proj_scale: f32,
         star_scale: f32,
+        focus: Option<([f64; 3], f64)>,
     ) -> Vec<(RepoId, String, f32, f32, u8)> {
+        // vue galaxie isolée : les noms des étoiles sont TOUJOURS présents
+        // (l'utilisateur doit lire la galaxie) → seuil beaucoup plus bas.
+        let min_sprite_px = if focus.is_some() { 2.4 } else { 7.0 };
         let mut out: Vec<(RepoId, String, f32, f32, f32, u8)> = Vec::new();
         for tile in self.tiles.values() {
             for (i, s) in tile.stars.iter().enumerate() {
@@ -859,14 +877,32 @@ impl ClientUniverse {
                 if s.flags & gu_api_sampled_flag() != 0 {
                     continue; // échantillon de forme : pas de label
                 }
+                // dans la sphère isolée ? (les étoiles hors focus sont masquées
+                // au rendu : pas de label non plus)
+                let in_focus = match focus {
+                    Some((fc, fr)) => {
+                        (DVec3::from(world) - DVec3::from(fc)).length() <= fr * 1.05
+                    }
+                    None => false,
+                };
+                if focus.is_some() && !in_focus {
+                    continue;
+                }
                 let rel = (DVec3::from(world) - cam_pos).as_vec3();
                 // taille apparente (même calcul que le vertex shader étoiles)
                 let dist = rel.length().max(1.0);
-                let base_px = (s.size as f32 * star_scale * proj_scale / dist as f32).clamp(1.0, 512.0);
+                let mut base_px =
+                    (s.size as f32 * star_scale * proj_scale / dist as f32).clamp(1.0, 512.0);
+                // le shader applique la SURBRILLANCE ×2.6 aux étoiles de la
+                // vue isolée : les labels doivent suivre le rendu réel
+                // (picking, labels et rendu partagent la visibilité)
+                if in_focus {
+                    base_px = (base_px * 2.6).clamp(1.0, 64.0);
+                }
                 // sprite cœur/halo visible
                 let halo_gate = ((base_px - 2.0) / 4.0).clamp(0.0, 1.0);
                 let sprite_px = (base_px * 1.6).max(base_px * (1.6 + 1.2 * halo_gate));
-                if sprite_px < 7.0 {
+                if sprite_px < min_sprite_px {
                     continue; // l'étoile n'est pas encore distinguable : pas de label
                 }
                 if let Some((sx, sy, _z)) = gu_spatial::project(rel, view_proj, width, height) {
@@ -880,8 +916,10 @@ impl ClientUniverse {
         }
         out.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
         out.truncate(budget);
-        if out.is_empty() {
+        if out.is_empty() && focus.is_none() {
             // vue éloignée : noms des galaxies visibles à la place
+            // (en vue galaxie isolée, les autres galaxies sont masquées :
+            //  leurs labels n'ont pas de sens)
             for g in &self.galaxies {
                 let rel = (DVec3::from(g.centroid) - cam_pos).as_vec3();
                 let dist = rel.length().max(1.0);

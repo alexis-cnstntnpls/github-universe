@@ -97,9 +97,9 @@ Quand une étoile est sélectionnée (clic ou recherche), ses relations réelles
 (liens pré-calculés par le backend depuis le contenu des repos) deviennent des
 planètes en orbite : au plus 16, triées par poids, orbite 2.4 + 0.7× rang fois
 le rayon de l'étoile, kepler approx (période 16 → 45 s). Le clic sur une
-galaxie est CHAÎNÉ : vol vers la galaxie → recherche de son étoile amiral
-(repo le plus populaire chargé) → vol vers elle et sélection, le
-mini-système solaire apparaît à l'arrivée. Cliquer une planète sélectionne le
+galaxie n'est PLUS chaîné : il ouvre la VUE ISOLÉE (voir plus bas) et la fiche
+galaxie ; visiter son étoile amiral est une action explicite
+(`visit_galaxy_flagship`). Cliquer une planète sélectionne le
 repo lié et vole vers sa propre étoile dans l'univers.
 
 Tout est animé GPU : la position orbitale est calculée dans le vertex shader
@@ -127,3 +127,33 @@ Astuce anti-bug : le clic sur une étoile (vue univers) fait un vol cinématique
 (approche 130 unités, tout le système visible sans être avalé par le halo)
 PUIS ouvre la fiche repo — le « système solaire » du repo apparaît autour de
 son étoile avec la fiche sur le côté.
+
+## Vue galaxie isolée (focus)
+
+Clic sur une galaxie (liste HUD ou picking 3D, `fly_to_galaxy`) → l'engine
+stocke `focus = (centre monde, rayon)` et l'expose dans l'uniform global
+`GlobalsUniform.focus` (vec4 : xyz centre, w rayon, w = 0 ⇒ inactif, 224 o au
+total). Toutes les passes de scène lisissent la même sphère :
+
+- **stars.wgsl / aggregate.wgsl / links.wgsl** : fondu
+  `1 − smoothstep(R, 1.08·R, |pos_monde − centre|)`, sprite entièrement
+  supprimé à fade ≤ 0.02 (off-screen). Tout est additif : pas de tri.
+- **stars.wgsl (surbrillance)** : dans la sphère, `base_px ×2.6` (clamp
+  étendu à 64 px) et intensité ×1.35 — les « points minuscules » deviennent
+  des astres lisibles ; le halo suit (base_px partagé).
+- **galaxy.wgsl** : les impostors des AUTRES galaxies passent à opacité 0
+  (distance centre > 0.8·R) ; celui de la galaxie visitée est atténué ×0.5
+  (les étoiles dominent).
+- **bg.wgsl** : le trou noir (point d'intérêt de la vue globale, au centre
+  du monde) disparaît, sauf si la galaxie visitée englobe l'origine.
+- **labels** : budget étendu (160), seuil de projection abaissé à 2.4 px
+  (vs 7) et exclusion des étoiles hors sphère : les noms des repos de la
+  galaxie sont TOUJOURS affichés, plus grands côté UI (`.labels.focus`).
+- **picking** : hors sphère, ni étoile ni galaxie ne sont cliquables
+  (picking et rendu partagent la visibilité).
+
+Un système planétaire sélectionné AVANT le clic et vivant hors de la sphère
+est désélectionné (pas de planètes fantômes). `focus` est annulé dès qu'un vol
+(`fly_to_pos`/`fly_to_repo`) cible un point hors de la sphère ×1.15 — le
+retour à l'univers complet est donc automatique depuis la recherche, un
+projet similaire, ou le bouton vue globale.

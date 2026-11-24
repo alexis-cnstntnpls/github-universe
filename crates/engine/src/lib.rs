@@ -224,6 +224,11 @@ pub struct Engine {
     pub callbacks: Callbacks,
     pub selected: Option<RepoId>,
     pub hovered: Option<RepoId>,
+    /// Vue galaxie isolée : Some((centre monde, rayon)) quand l'utilisateur
+    /// a cliqué une galaxie — le rendu masque le reste de l'univers,
+    /// agrandit et met en surbrillance les étoiles de cette galaxie.
+    /// None = vue globale.
+    pub focus: Option<([f64; 3], f64)>,
     /// filtres actifs : (ids de langages, seuil log-stars). Liste vide = tous.
     pub filter_langs: Vec<u32>,
     pub filter_min_stars_log: f32,
@@ -544,6 +549,7 @@ impl Engine {
             callbacks: Callbacks::default(),
             selected: None,
             hovered: None,
+            focus: None,
             filter_langs: Vec::new(),
             filter_min_stars_log: 0.0,
             filters_dirty: true,
@@ -605,6 +611,7 @@ impl Engine {
             callbacks: Callbacks::default(),
             selected: None,
             hovered: None,
+            focus: None,
             filter_langs: Vec::new(),
             filter_min_stars_log: 0.0,
             filters_dirty: true,
@@ -761,13 +768,44 @@ impl Engine {
     }
 
     pub fn fly_to_pos(&mut self, pos: [f64; 3], approach_dist: f64) {
+        // un vol dont la destination sort de la galaxie visitée (p.ex. retour
+        // à la vue globale) réaffiche l'univers entier
+        self.clear_focus_if_outside(pos);
         self.camera.fly_to(DVec3::from(pos), approach_dist);
+    }
+
+    /// Sort de la vue galaxie isolée si `pos` est hors de sa sphère (×1.15).
+    fn clear_focus_if_outside(&mut self, pos: [f64; 3]) {
+        if let Some((c, r)) = self.focus {
+            if (DVec3::from(pos) - DVec3::from(c)).length() > r * 1.15 {
+                self.focus = None;
+            }
+        }
     }
 
     /// Vol vers une galaxie. SANS sélection automatique : l'utilisateur
     /// observe la galaxie (fiche galaxie ouverte) et décide ensuite s'il
     /// visite son projet phare via `visit_galaxy_flagship`.
+    /// Active la VUE ISOLÉE : le reste de l'univers s'estompe, les étoiles
+    /// de la galaxie sont agrandies et mises en surbrillance.
     pub fn fly_to_galaxy(&mut self, pos: [f64; 3], radius: f64) {
+        let r = radius.max(1000.0);
+        self.focus = Some((pos, r));
+        // La vue isolée ne montre QUE cette galaxie : un système planétaire
+        // sélectionné ailleurs (planètes d'un repo d'une autre communauté)
+        // est désélectionné pour éviter les planètes fantômes.
+        let mut drop_system = false;
+        if let Some(id) = self.selected {
+            match self.universe.by_id.get(&id) {
+                Some((spos, _)) => {
+                    drop_system = (DVec3::from(*spos) - DVec3::from(pos)).length() > r * 1.05;
+                }
+                None => drop_system = true, // repo non chargé : pas de fantôme
+            }
+        }
+        if drop_system {
+            self.select(None);
+        }
         self.camera.fly_to(DVec3::from(pos), (radius * 1.6).max(20000.0));
     }
 
@@ -830,8 +868,12 @@ impl Engine {
 
     pub fn fly_to_repo(&mut self, id: RepoId) -> bool {
         if let Some((pos, _name)) = self.universe.by_id.get(&id) {
+            let target = *pos;
+            // voler vers un repo hors de la galaxie visitée (recherche, projet
+            // similaire) → retour à l'univers complet
+            self.clear_focus_if_outside(target);
             let size_hint: f64 = 60.0;
-            self.camera.fly_to(DVec3::from(*pos), size_hint.max(approach_for(id)));
+            self.camera.fly_to(DVec3::from(target), size_hint.max(approach_for(id)));
             self.select(Some(id));
             true
         } else {
@@ -883,6 +925,7 @@ impl Engine {
             h,
             proj_scale,
             self.config.star_scale,
+            self.focus,
         );
         hit.map(|sp| PickHit {
             id: sp.id,
@@ -1080,6 +1123,10 @@ impl Engine {
                 [c.x as f32, c.y as f32, c.z as f32, 1.0]
             },
             _pad2: [0.0; 3],
+            focus: match self.focus {
+                Some((c, r)) => [c[0] as f32, c[1] as f32, c[2] as f32, r as f32],
+                None => [0.0, 0.0, 0.0, 0.0],
+            },
         }
     }
 
@@ -1248,9 +1295,10 @@ impl Engine {
                 vp,
                 self.config.width as f32,
                 self.config.height as f32,
-                self.config.label_budget,
+                self.config.label_budget.max(if self.focus.is_some() { 160 } else { 0 }),
                 label_proj_scale,
                 self.config.star_scale,
+                self.focus,
             )
             .into_iter()
             .map(|(id, name, x, y, kind)| LabelHit { id, name, x, y, kind })

@@ -23,6 +23,7 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
+    focus: vec4<f32>,    // xyz = centre monde de la galaxie isolée, w = rayon (0 = off)
 };
 
 struct TileU {
@@ -85,6 +86,24 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
         return out0;
     }
 
+    // VUE GALAXIE ISOLÉE : focus.w > 0 → seules les étoiles de la sphère
+    // (centre monde focus.xyz, rayon focus.w) sont rendues — fondu court sur
+    // 8 % du rayon, le reste de l'univers disparaît entièrement.
+    var focus_fade = 1.0;
+    if (G.focus.w > 0.0) {
+        let world_abs = G.cam_pos.xyz + world;
+        let fr = G.focus.w;
+        focus_fade = 1.0 - smoothstep(fr, fr * 1.08, length(world_abs - G.focus.xyz));
+        if (focus_fade <= 0.02) {
+            out0.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
+            out0.uv = c;
+            out0.color = vec4<f32>(0.0);
+            out0.misc = vec4<f32>(0.0);
+            out0.extra = vec4<f32>(0.0);
+            return out0;
+        }
+    }
+
     // filtres (langage / popularité) : sprite envoyé hors écran
     var filtered = false;
     if (G.filter_count > 0u) {
@@ -113,7 +132,13 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
 
     let w = clip.w;
     // taille de base du cœur (px) — clamp min 1px pour garder des points visibles
-    let base_px = clamp(size_world * G.proj_scale / w, 1.0, 44.0);
+    var base_px = clamp(size_world * G.proj_scale / w, 1.0, 44.0);
+    if (G.focus.w > 0.0) {
+        // SURBRILLANCE vue isolée : les étoiles de la galaxie visitée sont
+        // ×2.6 plus grandes — des points minuscules deviennent des astres
+        // lisibles (le clamp monte à 64 px pour l'étoile phare).
+        base_px = clamp(base_px * mix(1.0, 2.6, focus_fade), 1.0, 64.0);
+    }
     // échantillon : fondu LOD (les tuiles enfants remplacent progressivement le nuage)
     if ((s.flags & FLAG_SAMPLED) != 0u) {
         let lod_out = 1.0 - smoothstep(0.35, 0.95, T.params.x);
@@ -140,8 +165,8 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
         out_s.clip = vec4<f32>(clip.xy + ndc_s * w, clip.zw);
         out_s.uv = c;
         out_s.color = gu_unpack_rgba(s.color);
-        out_s.misc = vec4<f32>(s.intensity * (0.55 * lod_out + 0.45), s.pulse, bitcast<f32>(s.flags), mode);
-        out_s.extra = vec4<f32>(base_px, sp, 0.0, 0.0);
+        out_s.misc = vec4<f32>(s.intensity * (0.55 * lod_out + 0.45) * mix(1.0, 1.35, focus_fade), s.pulse, bitcast<f32>(s.flags), mode);
+        out_s.extra = vec4<f32>(base_px, sp, focus_fade, 0.0);
         return out_s;
     }
     // taille du sprite : cœur serré ; halo = x2.2 une fois l'étoile résolue
@@ -162,8 +187,8 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
     }
     out.uv = c;
     out.color = gu_unpack_rgba(s.color);
-    out.misc = vec4<f32>(s.intensity, s.pulse, bitcast<f32>(s.flags), mode);
-    out.extra = vec4<f32>(base_px, sprite_px, 0.0, 0.0);
+    out.misc = vec4<f32>(s.intensity * mix(1.0, 1.35, focus_fade), s.pulse, bitcast<f32>(s.flags), mode);
+    out.extra = vec4<f32>(base_px, sprite_px, focus_fade, 0.0);
     return out;
 }
 
@@ -235,7 +260,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         // garde sa couleur de langage (avant : le disque entier blanchissait)
         let hotspot = exp(-r2 * 5.5);
         let white = 0.30 * core * tw + 0.50 * hotspot;
-        let lum = min((shape) * intensity * edge, 6.0);
+        let lum = min((shape) * intensity * edge * in.extra.z, 6.0);
         let col = mix(tint, vec3<f32>(1.0, 0.98, 0.94), white * 0.55);
         return vec4<f32>(col * lum, 1.0);
     } else {
@@ -243,7 +268,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let halo_gate = smoothstep(2.2, 7.0, base_px);
         let a = exp(-r2 * 5.0) * 0.030 * halo_gate;
         let core = exp(-r2 * 24.0) * 0.05 * halo_gate;
-        let lum = min((a + core) * intensity * edge, 4.0);
+        let lum = min((a + core) * intensity * edge * in.extra.z, 4.0);
         return vec4<f32>(rgb * lum, 1.0);
     }
 }

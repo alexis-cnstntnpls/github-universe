@@ -207,6 +207,14 @@ html, body, #root {
   text-shadow: 0 1px 4px #000, 0 0 8px rgba(110, 168, 255, 0.5);
   white-space: nowrap;
 }
+/* Vue galaxie isolée : les noms sont TOUJOURS affichés, plus grands,
+   plus lumineux — la galaxie se lit comme une carte de ses projets. */
+.labels.focus .label {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: rgba(235, 240, 252, 0.96);
+  text-shadow: 0 1px 3px #000, 0 0 10px rgba(130, 180, 255, 0.55), 0 0 22px rgba(80, 130, 255, 0.3);
+}
 
 .repo { top: 56px; right: 12px; width: min(420px, 92vw); max-height: calc(100vh - 120px); overflow-y: auto; }
 .repo-head { display: flex; gap: 10px; align-items: flex-start; margin-bottom: 10px; }
