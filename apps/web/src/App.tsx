@@ -541,11 +541,16 @@ export default function App() {
       gu.onLabels(setLabels);
       gu.onPick((h) => {
         setPicked(h);
-        if (h) {
+        // Rust already applies the typed selection; never treat a galaxy ID as a repo ID.
+        if (h?.kind === 1) {
+          setSelectedRepo(null);
+          setSelectedGalaxy(Number(h.id));
+        } else if (h) {
+          setSelectedGalaxy(null);
           setSelectedRepo(h.id);
-          gu.select(BigInt(h.id));
         } else {
-          gu.select(null);
+          setSelectedRepo(null);
+          setSelectedGalaxy(null);
         }
       });
       gu.onError((m) => setError(m));
@@ -902,7 +907,7 @@ export default function App() {
   return (
     <div className="explore">
       <canvas id="scene" ref={canvasRef} />
-      <Labels labels={labels} galaxyFocus={selectedGalaxy !== null} />
+      <Labels labels={labels} galaxyFocus={engineStats?.focus_id != null} />
       <Hud
         stats={engineStats}
         meta={meta}
@@ -937,7 +942,7 @@ export default function App() {
           onClose={() => setSelectedGalaxy(null)}
         />
       )}
-      {selectedRepo !== null && <RepoPanel repoId={selectedRepo} onClose={() => setSelectedRepo(null)} />}
+      {selectedRepo !== null && <RepoPanel repoId={selectedRepo} onClose={() => { setSelectedRepo(null); gu.select(null); }} />}
     </div>
   );
 }

@@ -1417,6 +1417,17 @@ impl Engine {
     pub fn update(&mut self, dt: f32) -> (DrawList, Vec<NodeCode>) {
         self.time += dt;
         self.camera.update(dt, &self.input);
+        // A global zoom-out must also leave the isolated galaxy / solar system.
+        if self.camera.mode == CameraMode::Atlas
+            && self.camera.transition.is_none()
+            && self.input.wheel > 0.0
+            && self.camera.atlas.distance() >= gu_camera::GLOBAL_ATLAS_DISTANCE
+        {
+            self.focus = None;
+            if !matches!(self.selection, Selection::Universe) {
+                self.apply_selection(Selection::Universe);
+            }
+        }
         let cam = self.camera.position();
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
         let vp = self.camera.view_proj(aspect);
@@ -1436,23 +1447,26 @@ impl Engine {
     /// Écrit les uniforms de tuiles (ancre relative caméra + fondu LOD).
     fn write_tile_uniforms(&mut self, draws: &DrawList) {
         let cam = self.camera.position();
-        let mut slots: Vec<u32> = Vec::new();
-        for d in draws.star_draws.iter().map(|d| d.slot)
+        // Dense slot masks replace repeated linear searches through draw lists.
+        let mut used = [false; gu_renderer::MAX_TILE_SLOTS];
+        let mut fades = [0.0f32; gu_renderer::MAX_TILE_SLOTS];
+        for slot in draws.star_draws.iter().map(|d| d.slot)
             .chain(draws.agg_draws.iter().map(|d| d.slot))
             .chain(draws.halo_draws.iter().map(|d| d.slot))
             .chain(draws.link_draws.iter().map(|d| d.slot))
         {
-            if !slots.contains(&d) {
-                slots.push(d);
-            }
+            used[slot as usize] = true;
         }
-        for slot in slots {
-            let Some((code, _)) = self.universe.slot_of.iter().find(|(_, s)| **s == slot as usize) else { continue };
+        for &(slot, fade) in &draws.slot_fades {
+            fades[slot as usize] = fade;
+        }
+        for (code, &slot) in &self.universe.slot_of {
+            if !used[slot] { continue; }
             let Some(t) = self.universe.tiles.get(code) else { continue };
             let anchor = t.anchor;
             let node_half = t.code.half_size() as f32;
             let rel = DVec3::from(anchor) - cam;
-            let fade = draws.slot_fades.iter().find(|(s, _)| *s == slot).map(|(_, f)| *f).unwrap_or(0.0);
+            let fade = fades[slot];
             let tu = TileUniform {
                 anchor: [rel.x as f32, rel.y as f32, rel.z as f32, node_half],
                 params: [fade, 0.0, 0.0, 0.0],

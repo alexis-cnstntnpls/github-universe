@@ -42,15 +42,18 @@ export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Pr
   useEffect(() => {
     if (!q.trim()) {
       setHits(null);
+      setSearching(false);
       return;
     }
+    let active = true;
     setSearching(true);
     const t = setTimeout(async () => {
       const r = await api.search(q.trim());
+      if (!active) return;
       setHits(r?.hits ?? []);
       setSearching(false);
     }, 200);
-    return () => clearTimeout(t);
+    return () => { active = false; clearTimeout(t); };
   }, [q]);
 
   const applyFilters = (l: number[], log10stars: number) => {
