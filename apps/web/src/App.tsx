@@ -560,7 +560,13 @@ export default function App() {
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     canvas.addEventListener('wheel', onWheel, { passive: false });
-    canvas.addEventListener('contextmenu', onCtx);
+        canvas.addEventListener('contextmenu', onCtx);
+    // reprise d'onglet : neutralise les mesures de qualité (frames aberrantes)
+    const onVis = () => {
+      if (document.visibilityState === 'visible') gu.onVisibilityResume();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
     window.addEventListener('keydown', onKey);
     window.addEventListener('keyup', onKey);
     (onMove as any)._lastHover = 0;

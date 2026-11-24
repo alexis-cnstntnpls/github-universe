@@ -54,7 +54,8 @@ fn bg_stars(dir: vec3<f32>, scale: f32, population: f32, size_px: f32, tw: f32, 
         let cell_ang = 1.0 / scale;
         let sz = min(size_px / G.proj_scale, cell_ang * 0.35);
         // disque PLEIN, bord net à ~1 px
-        let m = smoothstep(sz, sz * 0.35, d);
+        // disque plein à bord net ; bornes croissantes obligatoires
+        let m = 1.0 - smoothstep(sz * 0.35, sz, d);
         if (m > 0.0) {
             let twk = 0.66 + 0.34 * sin(G.time * (0.7 + 2.6 * h2.y) + h2.z * 44.0);
             var tint = vec3<f32>(1.0);

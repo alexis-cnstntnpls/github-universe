@@ -628,6 +628,11 @@ impl Engine {
         })
     }
 
+    /// Reprise d'onglet/focus : les mesures de qualité repartent neutres.
+    pub fn on_visibility_resume(&mut self) {
+        self.quality.on_resume();
+    }
+
     pub fn is_device_lost(&self) -> bool {
         *self.device_lost.lock().unwrap()
     }
