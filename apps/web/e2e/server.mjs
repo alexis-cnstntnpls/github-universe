@@ -50,7 +50,12 @@ const server = http.createServer((req, res) => {
       } catch {}
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end('{"ok":true}');
-      if (!body.includes('"step"') && !body.includes('"shot"')) setTimeout(() => process.exit(0), 300);
+      // exit UNIQUEMENT sur une étape finale explicite (pas sur un {error} :
+      // une erreur rapportée tuait le serveur avant la fin du diagnostic)
+      const o = (() => { try { return JSON.parse(body); } catch { return null; } })();
+      if (o && (o.step === 'shots-done' || o.step === 'diag-done' || o.step === 'autotest-done')) {
+        setTimeout(() => process.exit(0), 300);
+      }
     });
     return;
   }

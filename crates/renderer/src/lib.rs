@@ -1166,28 +1166,10 @@ impl Renderer {
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("frame") });
         let stage = self.config.debug_stage;
 
-        // debug stage 1 : fond seul, directement vers la cible finale
-        if self.config.debug_stage == 1 {
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                label: Some("scene_dbg"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.bg_pipeline);
-            pass.set_bind_group(0, &self.bg_bg, &[]);
-            pass.draw(0..3, 0..1);
-            drop(pass);
-            queue.submit([encoder.finish()]);
-            return;
-        }
+        // debug stage 1 : fond seul — désormais traité par le pipeline
+        // NORMAL (scène sans univers + composite) : l'ancien blit direct
+        // écrivait un pipeline rgba16float dans une cible LDR → echec de
+        // validation silencieux, image périmée. \(voir les conditions de draw\)
 
         // ---- 1. scène HDR ----
         {
@@ -1219,14 +1201,14 @@ impl Renderer {
             }
             // impostors de galaxies (vue lointaine) — voile additif
             // aligné sur la base réelle du layout
-            if stage != 3 && self.galaxy_count > 0 {
+            if stage != 1 && stage != 3 && self.galaxy_count > 0 {
                 pass.set_pipeline(&self.galaxy_pipeline);
                 pass.set_bind_group(0, &self.galaxy_bg, &[]);
                 pass.draw(0..6, 0..self.galaxy_count);
             }
             // agrégats (loin)
             let mask = if stage >= 4 { stage - 4 } else { 0xF };
-            if stage != 3 && !draws.agg_draws.is_empty() && (mask & 2) != 0 {
+            if stage != 1 && stage != 3 && !draws.agg_draws.is_empty() && (mask & 2) != 0 {
                 pass.set_pipeline(&self.agg_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 for d in &draws.agg_draws {
@@ -1237,7 +1219,7 @@ impl Renderer {
                 }
             }
             // liens
-            if stage != 3 && !draws.link_draws.is_empty() && (mask & 4) != 0 {
+            if stage != 1 && stage != 3 && !draws.link_draws.is_empty() && (mask & 4) != 0 {
                 pass.set_pipeline(&self.link_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 for d in &draws.link_draws {
@@ -1248,21 +1230,21 @@ impl Renderer {
                 }
             }
             // anneaux d'orbites du système (mêmes lignes que les liens)
-            if stage != 3 && self.sys_rings_count > 0 {
+            if stage != 1 && stage != 3 && self.sys_rings_count > 0 {
                 pass.set_pipeline(&self.link_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &self.sys_link_bg, &[SYSTEM_SLOT as u32 * TILE_UNIFORM_ALIGN as u32]);
                 pass.draw(0..self.sys_rings_count, 0..1);
             }
             // planètes du système sélectionné
-            if stage != 3 && self.system_count > 0 {
+            if stage != 1 && stage != 3 && self.system_count > 0 {
                 pass.set_pipeline(&self.planet_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &self.sys_bg, &[]);
                 pass.draw(0..6, 0..self.system_count);
             }
             // étoiles
-            if stage != 3 && !draws.star_draws.is_empty() && (mask & 1) != 0 {
+            if stage != 1 && stage != 3 && !draws.star_draws.is_empty() && (mask & 1) != 0 {
                 pass.set_pipeline(&self.star_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 for d in &draws.star_draws {
@@ -1273,7 +1255,7 @@ impl Renderer {
                 }
             }
             // halos
-            if stage != 3 && !draws.halo_draws.is_empty() && (mask & 8) != 0 {
+            if stage != 1 && stage != 3 && !draws.halo_draws.is_empty() && (mask & 8) != 0 {
                 pass.set_pipeline(&self.halo_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 for d in &draws.halo_draws {
