@@ -2,7 +2,7 @@
 //! clustering/positionnement (gu-universe) → persistance PostgreSQL (positions
 //! stables, nœuds d'octree, relations).
 
-use crate::gharchive::{fetch_hour, hours_between, HourFetch, HourlyEvents};
+use crate::gharchive::{fetch_hour, hours_between, HourFetch, RepoHourly};
 use crate::rest::{GitHubClient, SearchHitRaw};
 use crate::{activity_score, growth_score};
 use anyhow::{Context, Result};
@@ -140,7 +140,7 @@ pub async fn run_gharchive_with_repair(
                 tracing::debug!("heure {y}-{m}-{d} {h}h : pas encore archivée");
             }
             Ok(HourFetch::Aggregated(agg)) => {
-                let events: i64 = agg.values().map(|e| e.total()).sum();
+                let events: i64 = agg.values().map(|r| r.events.total()).sum();
                 let repos = agg.len();
                 stats.hours += 1;
                 stats.events += events as u64;
@@ -179,7 +179,7 @@ pub async fn run_gharchive_with_repair(
 pub async fn persist_hour(
     pool: &PgPool,
     hour: chrono::DateTime<chrono::Utc>,
-    agg: &HashMap<(u64, String), HourlyEvents>,
+    agg: &HashMap<u64, RepoHourly>,
 ) -> Result<()> {
     let mut tx = pool.begin().await?;
 
@@ -192,7 +192,7 @@ pub async fn persist_hour(
 
     // 2. upsert des repos en batch — les renommages GitHub propagent
     //    name_with_owner, owner, name et l'URL
-    let entries: Vec<(&u64, &String, &HourlyEvents)> = agg.iter().map(|((id, name), e)| (id, name, e)).collect();
+    let entries: Vec<(&u64, &String, &crate::gharchive::HourlyEvents)> = agg.iter().map(|(id, r)| (id, &r.name, &r.events)).collect();
     for chunk in entries.chunks(BATCH) {
         if chunk.is_empty() {
             continue;
@@ -251,7 +251,7 @@ pub async fn persist_hour(
     }
 
     // 4. l'heure est complète
-    let events: i64 = agg.values().map(|e| e.total()).sum();
+    let events: i64 = agg.values().map(|r| r.events.total()).sum();
     set_hour_status(&mut tx, hour, HourStatus::Complete, agg.len(), events).await?;
 
     tx.commit().await?;
@@ -259,19 +259,32 @@ pub async fn persist_hour(
 }
 
 /// Recalcule les scores d'activité / croissance à partir des événements horaires.
+///
+/// Les fenêtres (24 h / 7 j / 30 j) sont ancrées sur la DERNIÈRE HEURE ARCHIVÉE
+/// (`max(hour)` de ingest_hours complete) et non sur `now()` : GH Archive a
+/// ~24 h de retard, `now() - 24 h` serait toujours après la dernière heure
+/// importée et tous les scores seraient à zéro à tort.
 pub async fn run_score(pool: &PgPool) -> Result<u64> {
+    let last_hour: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT max(hour) FROM ingest_hours WHERE status = 'complete'")
+            .fetch_one(pool)
+            .await?;
+    let Some(last_hour) = last_hour else {
+        return Ok(0); // aucune heure archivée : rien à scorer
+    };
     let res = sqlx::query(
         r#"UPDATE repos r SET
-             stars_gained_24h = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '24 hours'), 0),
-             stars_gained_7d  = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '7 days'), 0),
-             stars_gained_30d = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '30 days'), 0),
-             pushes_24h      = COALESCE((SELECT SUM(e.pushes) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '24 hours'), 0),
+             stars_gained_24h = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '24 hours'), 0),
+             stars_gained_7d  = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '7 days'), 0),
+             stars_gained_30d = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '30 days'), 0),
+             pushes_24h      = COALESCE((SELECT SUM(e.pushes) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '24 hours'), 0),
              activity_score  = LEAST(
-                 LN(GREATEST(COALESCE((SELECT SUM(e.stars + e.pushes + e.commits + e.forks + e.prs + e.issues + e.releases) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '24 hours'), 0)
-                    + 3 * GREATEST(COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '24 hours'), 0), 0), 1)) / 9.0,
+                 LN(GREATEST(COALESCE((SELECT SUM(e.stars + e.pushes + e.commits + e.forks + e.prs + e.issues + e.releases) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '24 hours'), 0)
+                    + 3 * GREATEST(COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '24 hours'), 0), 0), 1)) / 9.0,
                  1.0)
            WHERE EXISTS (SELECT 1 FROM repo_events_hourly e WHERE e.repo_id = r.id)"#,
     )
+    .bind(last_hour)
     .execute(pool)
     .await?;
     Ok(res.rows_affected())

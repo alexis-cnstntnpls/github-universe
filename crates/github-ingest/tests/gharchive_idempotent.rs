@@ -10,7 +10,7 @@
 
 #![cfg(feature = "integration")]
 
-use gu_github_ingest::gharchive::HourlyEvents;
+use gu_github_ingest::gharchive::{HourlyEvents, RepoHourly};
 use gu_github_ingest::pipeline::{hour_status_for_test, HourStatus};
 use sqlx::{PgPool, Row};
 
@@ -54,15 +54,21 @@ async fn test_pool() -> PgPool {
     pool
 }
 
-fn agg_hour() -> std::collections::HashMap<(u64, String), HourlyEvents> {
+fn agg_hour() -> std::collections::HashMap<u64, RepoHourly> {
     let mut m = std::collections::HashMap::new();
     m.insert(
-        (10270250, "torvalds/linux".to_string()),
-        HourlyEvents { stars: 3, pushes: 2, commits: 7, forks: 1, prs: 2, issues: 1, releases: 0 },
+        10270250,
+        RepoHourly {
+            name: "torvalds/linux".to_string(),
+            events: HourlyEvents { stars: 3, pushes: 2, commits: 7, forks: 1, prs: 2, issues: 1, releases: 0 },
+        },
     );
     m.insert(
-        (11774252, "facebook/react".to_string()),
-        HourlyEvents { stars: 12, pushes: 1, commits: 4, forks: 2, prs: 3, issues: 5, releases: 1 },
+        11774252,
+        RepoHourly {
+            name: "facebook/react".to_string(),
+            events: HourlyEvents { stars: 12, pushes: 1, commits: 4, forks: 2, prs: 3, issues: 5, releases: 1 },
+        },
     );
     m
 }
@@ -138,8 +144,8 @@ async fn reimport_donnees_corrigees_remplace_les_agregats() {
     // un premier import PARTIEL (exécution interrompue) a laissé 99 stars
     let mut partial = std::collections::HashMap::new();
     partial.insert(
-        (10270250, "torvalds/linux".to_string()),
-        HourlyEvents { stars: 99, ..Default::default() },
+        10270250,
+        RepoHourly { name: "torvalds/linux".to_string(), events: HourlyEvents { stars: 99, ..Default::default() } },
     );
     gu_github_ingest::pipeline::persist_hour(&pool, hour, &partial).await.expect("import partiel");
 
@@ -162,11 +168,11 @@ async fn renommage_de_repo_est_propage() {
         .with_timezone(&chrono::Utc);
     // import 1 : ancien nom
     let mut a = std::collections::HashMap::new();
-    a.insert((42, "old-owner/renamed".to_string()), HourlyEvents { stars: 5, ..Default::default() });
+    a.insert(42, RepoHourly { name: "old-owner/renamed".to_string(), events: HourlyEvents { stars: 5, ..Default::default() } });
     gu_github_ingest::pipeline::persist_hour(&pool, hour, &a).await.unwrap();
     // import 2 : MÊME id GitHub, nouveau nom (renommage réel)
     let mut b = std::collections::HashMap::new();
-    b.insert((42, "new-owner/renamed".to_string()), HourlyEvents { stars: 5, ..Default::default() });
+    b.insert(42, RepoHourly { name: "new-owner/renamed".to_string(), events: HourlyEvents { stars: 5, ..Default::default() } });
     gu_github_ingest::pipeline::persist_hour(&pool, hour, &b).await.unwrap();
 
     let row = sqlx::query("SELECT name_with_owner, owner, name, html_url FROM repos WHERE id = 42")

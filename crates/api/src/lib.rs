@@ -138,14 +138,18 @@ async fn data_coverage(pool: &sqlx::PgPool) -> DataCoverage {
     //   EST couverte — le décompte sur repo_events_hourly la comptait
     //   manquante à tort (elle n'y laisse aucune ligne) ;
     // - une heure marquée `error`/`unavailable` reste exclue des fenêtres.
+    // Les fenêtres sont ancrées sur la DERNIÈRE HEURE ARCHIVÉE (max hour
+    // complete), pas sur now() : GH Archive a ~24 h de retard, ancrer sur
+    // now() rendrait la fenêtre 24 h vide à tort alors que les 24 dernières
+    // heures archivées sont bien couvertes.
     let r = sqlx::query(
         r#"SELECT
              count(*)::bigint AS h,
              min(hour) AS a,
              max(hour) AS b,
-             count(*) FILTER (WHERE hour > now() - interval '24 hours')::bigint AS h24,
-             count(*) FILTER (WHERE hour > now() - interval '7 days')::bigint AS h7,
-             count(*) FILTER (WHERE hour > now() - interval '30 days')::bigint AS h30
+             count(*) FILTER (WHERE hour > (SELECT max(hour) FROM ingest_hours WHERE status = 'complete') - interval '24 hours')::bigint AS h24,
+             count(*) FILTER (WHERE hour > (SELECT max(hour) FROM ingest_hours WHERE status = 'complete') - interval '7 days')::bigint AS h7,
+             count(*) FILTER (WHERE hour > (SELECT max(hour) FROM ingest_hours WHERE status = 'complete') - interval '30 days')::bigint AS h30
            FROM ingest_hours WHERE status = 'complete'"#,
     )
     .fetch_one(pool)

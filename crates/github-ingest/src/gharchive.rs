@@ -23,6 +23,16 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 
+/// Événements agrégés d'un repo pour une heure, avec son nom au moment du
+/// DERNIER événement compté de l'heure (un repo renommé en cours d'heure
+/// n'apparaît qu'une fois : la clé d'agrégation est l'identifiant GitHub,
+/// stable, pas le nom).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoHourly {
+    pub name: String,
+    pub events: HourlyEvents,
+}
+
 /// Événement agrégé par repo pour une heure.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HourlyEvents {
@@ -61,7 +71,7 @@ pub enum EventKind {
 #[derive(Debug)]
 pub enum HourFetch {
     /// Archive téléchargée et agrégée (peut être vide d'événements comptés).
-    Aggregated(HashMap<(u64, String), HourlyEvents>),
+    Aggregated(HashMap<u64, RepoHourly>),
     /// 404 : l'archive de cette heure n'existe pas (pas encore publiée).
     /// État distinct d'une erreur : sera retentée aux import suivants.
     Unavailable,
@@ -111,30 +121,34 @@ pub fn parse_event_line(line: &str) -> Option<(u64, String, EventKind)> {
 }
 
 /// Incrémente l'agrégat d'un repo avec un événement parsé.
-fn bump(map: &mut HashMap<(u64, String), HourlyEvents>, id: u64, name: String, kind: EventKind) {
+/// La clé est l'identifiant GitHub (stable) : un repo renommé en cours
+/// d'heure fusionne ses événements sous une seule entrée, et le nom retenu
+/// est celui du dernier événement compté (le plus récent).
+fn bump(map: &mut HashMap<u64, RepoHourly>, id: u64, name: String, kind: EventKind) {
     // les événements non comptés ne doivent PAS créer d'entrée (sinon un
     // repo observé uniquement via CreateEvent ressemblerait à un repo actif)
     if matches!(kind, EventKind::Ignored | EventKind::Other) {
         return;
     }
-    let e = map.entry((id, name)).or_default();
+    let e = map.entry(id).or_default();
+    e.name = name;
     match kind {
-        EventKind::Star => e.stars += 1,
+        EventKind::Star => e.events.stars += 1,
         EventKind::Push { commits } => {
-            e.pushes += 1;
-            e.commits += commits;
+            e.events.pushes += 1;
+            e.events.commits += commits;
         }
-        EventKind::Fork => e.forks += 1,
-        EventKind::PrOpened => e.prs += 1,
-        EventKind::IssueOpened => e.issues += 1,
-        EventKind::Release => e.releases += 1,
+        EventKind::Fork => e.events.forks += 1,
+        EventKind::PrOpened => e.events.prs += 1,
+        EventKind::IssueOpened => e.events.issues += 1,
+        EventKind::Release => e.events.releases += 1,
         EventKind::Ignored | EventKind::Other => unreachable!(),
     }
 }
 
 /// Agrège un ensemble de lignes d'événements.
-pub fn aggregate_events<'a, I: IntoIterator<Item = &'a str>>(lines: I) -> HashMap<(u64, String), HourlyEvents> {
-    let mut out: HashMap<(u64, String), HourlyEvents> = HashMap::new();
+pub fn aggregate_events<'a, I: IntoIterator<Item = &'a str>>(lines: I) -> HashMap<u64, RepoHourly> {
+    let mut out: HashMap<u64, RepoHourly> = HashMap::new();
     for line in lines {
         let Some((id, name, kind)) = parse_event_line(line) else { continue };
         bump(&mut out, id, name, kind);
@@ -144,15 +158,15 @@ pub fn aggregate_events<'a, I: IntoIterator<Item = &'a str>>(lines: I) -> HashMa
 
 /// Agrège un fichier horaire (contenu décompressé). Utilitaire de test ;
 /// en production on utilise `aggregate_reader` (streaming).
-pub fn aggregate_hour(content: &str) -> HashMap<(u64, String), HourlyEvents> {
+pub fn aggregate_hour(content: &str) -> HashMap<u64, RepoHourly> {
     aggregate_events(content.lines())
 }
 
 /// Agrège un fichier horaire LU EN STREAMING : le contenu décompressé n'est
 /// jamais matérialisé intégralement, seules les agrégats vivent en mémoire.
-pub fn aggregate_reader(reader: impl BufRead) -> HashMap<(u64, String), HourlyEvents> {
+pub fn aggregate_reader(reader: impl BufRead) -> HashMap<u64, RepoHourly> {
     let mut lines = reader.lines();
-    let mut out: HashMap<(u64, String), HourlyEvents> = HashMap::new();
+    let mut out: HashMap<u64, RepoHourly> = HashMap::new();
     while let Some(line) = lines.next() {
         match line {
             Ok(line) => {
@@ -223,6 +237,10 @@ mod tests {
     const RELEASE: &str = r#"{"type":"ReleaseEvent","actor":{"id":5,"login":"e"},"repo":{"id":1,"name":"a/b"},"payload":{"action":"published","release":{"tag_name":"v1.0"}}}"#;
     const FORK: &str = r#"{"type":"ForkEvent","actor":{"id":6,"login":"f"},"repo":{"id":1,"name":"a/b"},"payload":{"forkee":{"id":99}}}"#;
     const CREATE_EVENT: &str = r#"{"type":"CreateEvent","actor":{"id":7,"login":"g"},"repo":{"id":2,"name":"c/d"},"payload":{"ref":"main","ref_type":"branch"}}"#;
+    // même repo (id 42) vu sous deux noms dans la MÊME heure (renommage) :
+    // les événements doivent fusionner sous UNE entrée (clé = id GitHub)
+    const RENAMED_OLD: &str = r#"{"type":"WatchEvent","actor":{"id":8,"login":"h"},"repo":{"id":42,"name":"old-owner/proj"},"payload":{"action":"started"}}"#;
+    const RENAMED_NEW_PUSH: &str = r#"{"type":"PushEvent","actor":{"id":8,"login":"h"},"repo":{"id":42,"name":"new-owner/proj"},"payload":{"push_id":12,"size":2,"ref":"refs/heads/main","commits":[{"sha":"x"},{"sha":"y"}]}}"#;
 
     #[test]
     fn watch_est_une_star() {
@@ -261,7 +279,7 @@ mod tests {
         // Événement réel : action dans payload. Avant le correctif, prs/issues
         // valaient TOUJOURS 0.
         let agg = aggregate_events([PR_OPENED, ISSUE_OPENED]);
-        let e = &agg[&(1, "a/b".to_string())];
+        let e = &agg[&1].events;
         assert_eq!(e.prs, 1, "PR opened doit être comptée via payload.action");
         assert_eq!(e.issues, 1, "Issue opened doit être comptée via payload.action");
     }
@@ -273,7 +291,7 @@ mod tests {
             PR_CLOSED_MERGED, ISSUE_CLOSED,
         ];
         let agg = aggregate_events(content);
-        let e = &agg[&(1, "a/b".to_string())];
+        let e = &agg[&1].events;
         assert_eq!(e.stars, 0, "le star est sur torvalds/linux");
         assert_eq!(e.pushes, 2, "deux PushEvent");
         assert_eq!(e.commits, 4, "3 + 1 commits réels");
@@ -282,9 +300,22 @@ mod tests {
         assert_eq!(e.issues, 1, "seule l'issue opened compte");
         assert_eq!(e.releases, 1);
         assert_eq!(e.total(), 6, "6 événements comptés");
-        let linux = &agg[&(10270250, "torvalds/linux".to_string())];
+        let linux = &agg[&10270250].events;
         assert_eq!(linux.stars, 1);
-        assert!(!agg.contains_key(&(2, "c/d".to_string())), "CreateEvent hors périmètre");
+        assert!(!agg.contains_key(&2), "CreateEvent hors périmètre");
+    }
+
+    #[test]
+    fn renommage_dans_l_heure_fusionne_par_id() {
+        // régression : clé (id, name) produisait DEUX lignes pour le même
+        // repo_events_hourly (repo_id, hour) → duplicate key au --repair
+        let agg = aggregate_events([RENAMED_OLD, RENAMED_NEW_PUSH]);
+        assert_eq!(agg.len(), 1, "un seul agrégat pour l'id 42");
+        let e = &agg[&42];
+        assert_eq!(e.events.stars, 1);
+        assert_eq!(e.events.pushes, 1);
+        assert_eq!(e.events.commits, 2);
+        assert_eq!(e.name, "new-owner/proj", "le nom retenu est le plus récent");
     }
 
     #[test]
