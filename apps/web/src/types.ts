@@ -145,6 +145,15 @@ export interface SearchHit {
   score: number;
 }
 
+export interface DataCoverage {
+  hours_ingested: number;
+  first_hour: string | null;
+  last_hour: string | null;
+  covered_24h: boolean;
+  covered_7d: boolean;
+  covered_30d: boolean;
+}
+
 export interface GlobalStats {
   repos_indexed: number;
   events_processed: number;
@@ -153,6 +162,7 @@ export interface GlobalStats {
   fastest_growing_7d: SearchHit[];
   most_active_24h: SearchHit[];
   newest_galaxies: GalaxyInfo[];
+  data_coverage: DataCoverage;
 }
 
 export interface SimilarRepo {
@@ -189,9 +199,14 @@ export interface RepoDetail {
   topics: string[];
   homepage: string | null;
   license: string | null;
+  /// Nouvelles stars OBSERVÉES via GH Archive (>= 0). null = fenêtre non couverte.
   growth_24h: number | null;
   growth_7d: number | null;
   growth_30d: number | null;
+  /// Croissance NETTE des stars depuis les snapshots GitHub — SIGNÉE (peut être négative).
+  net_growth_7d: number | null;
+  /// Couverture réelle de la collecte (heures GH Archive ingérées, fenêtres valables)
+  data_coverage: DataCoverage;
   activity_score: number | null;
   pos: [number, number, number];
   community: number | null;

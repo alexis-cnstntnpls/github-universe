@@ -131,6 +131,11 @@ async fn api_meta_stats_galaxies() {
     assert_eq!(v["events_processed"], 166); // 120+30+2+5+8+1
     let langs = v["top_languages"].as_array().unwrap();
     assert!(langs.iter().any(|l| l["language"] == "JavaScript"));
+    // fenêtre 7 j non couverte (1 seule heure ingérée) : classement vidé,
+    // couverture exposée — pas de tendance fabriquée
+    assert_eq!(v["fastest_growing_7d"].as_array().unwrap().len(), 0);
+    assert_eq!(v["data_coverage"]["hours_ingested"], 1);
+    assert_eq!(v["data_coverage"]["covered_7d"], false);
 
     let (st, body) = get(app, "/api/galaxies").await;
     assert_eq!(st, StatusCode::OK);
@@ -180,7 +185,10 @@ async fn api_repo_detail_and_search() {
     assert_eq!(v["name"], "facebook/react");
     assert_eq!(v["stars"], 252815);
     assert_eq!(v["language"], "JavaScript");
-    assert_eq!(v["growth_7d"], 900);
+    // Fenêtre 7 j NON couverte (une seule heure d'événements dans la base de
+    // test) : la valeur est maintenant honnêtement indisponible, pas 900.
+    assert_eq!(v["growth_7d"], serde_json::Value::Null);
+    assert!(v["data_coverage"]["hours_ingested"].as_i64().unwrap() >= 1);
     assert!(v["pos"].as_array().unwrap().len() == 3);
     assert!(v["html_url"] == "https://github.com/facebook/react");
 

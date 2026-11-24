@@ -8,6 +8,12 @@ interface Props {
   onClose: () => void;
 }
 
+/** Valeur signée : '+' seulement pour les positifs — jamais '+-12'. */
+function signed(v: number | null): string {
+  if (v === null) return '—';
+  return v > 0 ? `+${fmt(v)} ★` : `${fmt(v)} ★`;
+}
+
 function fmt(n: number): string {
   return n.toLocaleString('fr-FR');
 }
@@ -60,11 +66,20 @@ export default function RepoPanel({ repoId, onClose }: Props) {
             <div><span>Forks</span><b>{fmt(repo.forks)}</b></div>
             <div><span>Issues ouvertes</span><b>{fmt(repo.open_issues)}</b></div>
             <div><span>Dernière activité</span><b>{rel(repo.last_push_at)}</b></div>
-            <div><span>Croissance 24 h</span><b>{repo.growth_24h !== null ? `+${fmt(repo.growth_24h)} ★` : '—'}</b></div>
-            <div><span>Croissance 7 j</span><b>{repo.growth_7d !== null ? `+${fmt(repo.growth_7d)} ★` : '—'}</b></div>
-            <div><span>Croissance 30 j</span><b>{repo.growth_30d !== null ? `+${fmt(repo.growth_30d)} ★` : '—'}</b></div>
+            <div><span>Nouvelles stars 24 h</span><b>{signed(repo.growth_24h)}</b></div>
+            <div><span>Nouvelles stars 7 j</span><b>{signed(repo.growth_7d)}</b></div>
+            <div><span>Nouvelles stars 30 j</span><b>{signed(repo.growth_30d)}</b></div>
+            <div><span>Croissance nette 7 j</span><b title="Différence entre deux snapshots des compteurs GitHub — peut être négative.">{repo.net_growth_7d !== null ? `${repo.net_growth_7d > 0 ? '+' : ''}${fmt(repo.net_growth_7d)} ★` : '—'}</b></div>
             <div><span>Licence</span><b>{repo.license ?? '—'}</b></div>
           </div>
+          {repo.data_coverage && (
+            <div className="coverage" title="Périmètre réel de la collecte GH Archive. Les fenêtres non couvertes s'affichent comme indisponibles plutôt que comme des valeurs faussées.">
+              Collecte : {repo.data_coverage.hours_ingested.toLocaleString('fr-FR')} heures couvertes
+              {repo.data_coverage.covered_24h ? '' : ' · 24 h non couverte'}
+              {repo.data_coverage.covered_7d ? '' : ' · 7 j non couvert'}
+              {repo.data_coverage.covered_30d ? '' : ' · 30 j non couvert'}
+            </div>
+          )}
           {repo.topics.length > 0 && (
             <div className="topics">
               {repo.topics.map((t) => (

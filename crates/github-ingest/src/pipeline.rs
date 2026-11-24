@@ -261,6 +261,20 @@ pub async fn run_enrich(pool: &PgPool, top: usize, readme_top: usize, token: Opt
     let mut n = 0;
     for (i, hit) in hits.iter().enumerate() {
         upsert_search_hit(pool, hit).await?;
+        // snapshot des compteurs réels : base de la croissance NETTE
+        // (signée, potentiellement négative) entre deux observations
+        sqlx::query(
+            "INSERT INTO repo_snapshots (repo_id, observed_at, stars, forks, open_issues)
+             VALUES ($1, date_trunc('hour', now()), $2, $3, $4)
+             ON CONFLICT (repo_id, observed_at) DO UPDATE SET
+               stars = EXCLUDED.stars, forks = EXCLUDED.forks, open_issues = EXCLUDED.open_issues",
+        )
+        .bind(hit.id as i64)
+        .bind(hit.stars as i32)
+        .bind(hit.forks as i32)
+        .bind(hit.open_issues as i32)
+        .execute(pool)
+        .await?;
         n += 1;
         if i < readme_top {
             match client.fetch_readme_excerpt(&hit.full_name, 4000).await {

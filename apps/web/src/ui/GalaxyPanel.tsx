@@ -118,7 +118,7 @@ export default function GalaxyPanel({
                       {r.name}
                     </button>
                     <span className="lang-meta">
-                      +{r.gained_24h ?? 0} sur la fenêtre couverte
+                      +{r.gained_24h ?? 0} ★ observées (fenêtre couverte)
                     </span>
                   </li>
                 ))}
