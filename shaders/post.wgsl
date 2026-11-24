@@ -82,8 +82,9 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // vignettage
     let vig = 1.0 - 0.22 * pow(length(uv - 0.5) * 1.5, 2.0);
     col *= vig;
-    // dithering
-    let dith = gu_hash13(vec3<f32>(frag.xy, P.time)) - 0.5;
-    col += vec3<f32>(dith) * (1.0 / 255.0);
+    // dithering SPATIAL FIXE : la version temporelle (P.time) produisait un
+    // grain qui scintillait à chaque frame — visible sur les aplats sombres.
+    let dith = gu_hash13(vec3<f32>(frag.xy, 3.77)) - 0.5;
+    col += vec3<f32>(dith) * (0.8 / 255.0);
     return vec4<f32>(col, 1.0);
 }
