@@ -169,6 +169,17 @@ pub struct GalaxyInfo {
     pub count: u64,
     pub shape: GalaxyShape,
     pub activity: f32,
+    /// Base orthonormée du disque : [eu, ev, en] — en = normale. L'impostor
+    /// de vue lointaine reconstruit le disque dans CETTE base pour rester
+    /// aligné sur les positions réelles des repos (bras du layout).
+    #[serde(default = "default_galaxy_basis")]
+    pub basis: [[f64; 3]; 3],
+}
+
+/// Base par défaut (axe X plan, axe Z plan, normale Y) pour les galaxies
+/// d'un ancien snapshot sans base persistée.
+pub fn default_galaxy_basis() -> [[f64; 3]; 3] {
+    [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

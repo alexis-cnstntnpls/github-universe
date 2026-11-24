@@ -493,8 +493,11 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         let hex = format!("#{:02x}{:02x}{:02x}", g.color[0], g.color[1], g.color[2]);
         let shape = format!("{:?}", g.shape).to_lowercase();
         sqlx::query(
-            "INSERT INTO communities (id, name, color, center, radius, shape, repo_count) VALUES ($1,$2,$3,$4,$5,$6,$7)
-             ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, color=EXCLUDED.color, center=EXCLUDED.center, radius=EXCLUDED.radius, shape=EXCLUDED.shape, repo_count=EXCLUDED.repo_count",
+            "INSERT INTO communities (id, name, color, center, radius, shape, repo_count, basis_u, basis_v, basis_n)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+             ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, color=EXCLUDED.color, center=EXCLUDED.center,
+               radius=EXCLUDED.radius, shape=EXCLUDED.shape, repo_count=EXCLUDED.repo_count,
+               basis_u=EXCLUDED.basis_u, basis_v=EXCLUDED.basis_v, basis_n=EXCLUDED.basis_n",
         )
         .bind(g.id as i32)
         .bind(&g.label)
@@ -503,6 +506,9 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         .bind(g.radius)
         .bind(shape)
         .bind(g.count as i32)
+        .bind(&g.basis[0])
+        .bind(&g.basis[1])
+        .bind(&g.basis[2])
         .execute(&mut *tx)
         .await?;
     }

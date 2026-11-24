@@ -11,12 +11,13 @@ pub fn load(name: &str) -> String {
         "links" => include_str!("../../../shaders/links.wgsl"),
         "post" => include_str!("../../../shaders/post.wgsl"),
         "planets" => include_str!("../../../shaders/planets.wgsl"),
+        "galaxy" => include_str!("../../../shaders/galaxy.wgsl"),
         other => panic!("shader inconnu: {other}"),
     };
     src.replace("// COMMON_HASH", COMMON)
 }
 
-pub const ALL_SHADERS: &[&str] = &["bg", "stars", "aggregate", "links", "post", "planets"];
+pub const ALL_SHADERS: &[&str] = &["bg", "stars", "aggregate", "links", "post", "planets", "galaxy"];
 
 #[cfg(test)]
 mod tests {

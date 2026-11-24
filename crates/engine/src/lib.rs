@@ -22,7 +22,7 @@ pub use quality::{QualityController, QualityTier};
 use glam::{DVec3, Mat4};
 use gu_camera::{CameraInfo, CameraMode, CameraRig, InputState};
 use gu_data_model::wire::RegionTile;
-use gu_data_model::{RepoId, UniverseMeta};
+use gu_data_model::{GalaxyShape, RepoId, UniverseMeta};
 use gu_renderer::{
     DrawList, GlobalsUniform, PlanetInstGpu, RenderConfig, Renderer, SysUniform, TileUniform,
     MAX_PLANETS, SYSTEM_SLOT, TILE_UNIFORM_ALIGN,
@@ -653,6 +653,48 @@ impl Engine {
             serde_json::from_str(json).map_err(|e| EngineError::Tile(format!("meta: {e}")))?;
         self.universe.meta = Some(pack.meta);
         self.universe.galaxies = pack.galaxies;
+        // impostors de vue lointaine : instances STATIQUES dérivées du méta —
+        // base réelle du disque (layout), teinte du langage dominant, activité
+        let inst: Vec<gu_renderer::GalaxyInstGpu> = self
+            .universe
+            .galaxies
+            .iter()
+            .map(|g| {
+                let shape_id: f32 = match g.shape {
+                    GalaxyShape::Spiral => 0.0,
+                    GalaxyShape::Elliptical => 1.0,
+                    GalaxyShape::Irregular => 2.0,
+                    GalaxyShape::Cloud => 3.0,
+                    GalaxyShape::Ring => 4.0,
+                };
+                let b = &g.basis;
+                gu_renderer::GalaxyInstGpu {
+                    center_size: [
+                        g.centroid[0] as f32,
+                        g.centroid[1] as f32,
+                        g.centroid[2] as f32,
+                        g.radius as f32,
+                    ],
+                    color_shape: [
+                        g.color[0] as f32 / 255.0,
+                        g.color[1] as f32 / 255.0,
+                        g.color[2] as f32 / 255.0,
+                        shape_id,
+                    ],
+                    // wind 2.6 / pitch 0.07 : constantes PARTAGÉES avec
+                    // l'équation des bras du layout (crates/universe)
+                    eu_wind: [b[0][0] as f32, b[0][1] as f32, b[0][2] as f32, 2.6],
+                    ev_pitch: [b[1][0] as f32, b[1][1] as f32, b[1][2] as f32, 0.07],
+                    en_act: [
+                        b[2][0] as f32,
+                        b[2][1] as f32,
+                        b[2][2] as f32,
+                        g.activity.clamp(0.0, 1.0),
+                    ],
+                }
+            })
+            .collect();
+        self.renderer.write_galaxies(&self.queue, &inst);
         Ok(())
     }
 

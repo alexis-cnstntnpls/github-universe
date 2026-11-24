@@ -116,6 +116,25 @@ pub struct StarInstGpu {
 const _: () = assert!(std::mem::size_of::<StarInstGpu>() == 48);
 const _: () = assert!(std::mem::size_of::<AggInstGpu>() == 32);
 
+/// Instance d'impostor de galaxie (vue lointaine) — statique, uploadée une
+/// fois au chargement du méta. La base réelle du disque ([eu, ev, en] du
+/// layout) garantit l'alignement sur les vraies étoiles. 80 octets.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GalaxyInstGpu {
+    pub center_size: [f32; 4],  // xyz centre monde, w rayon
+    pub color_shape: [f32; 4],  // rgb 0..1, w = id de forme (0..4)
+    pub eu_wind: [f32; 4],      // axe θ=0 du disque ; w = constante de wind (2.6)
+    pub ev_pitch: [f32; 4],     // second axe du plan ; w = pitch (0.07)
+    pub en_act: [f32; 4],       // NORMALE du disque ; w = activité réelle 0..1
+}
+
+/// Nombre maximal de galaxies pouvant être rendues comme impostors.
+pub const MAX_GALAXIES: usize = 4096;
+
+/// Le stride WGSL du storage array<GalaxyInst> est 80 : assert compile-time.
+const _: () = assert!(std::mem::size_of::<GalaxyInstGpu>() == 80);
+
 /// Instance agrégat côté GPU (32 octets).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -296,6 +315,11 @@ pub struct Renderer {
     pub sys_link_buf: Buffer,
     pub sys_link_bg: BindGroup,
     sys_rings_count: u32,
+    // impostors de galaxies (vue lointaine)
+    galaxy_pipeline: RenderPipeline,
+    pub galaxy_buf: Buffer,
+    pub galaxy_bg: BindGroup,
+    galaxy_count: u32,
 }
 
 /// Enregistre un pass de post-traitement avec son propre slot d'uniform (offset dynamique).
@@ -373,6 +397,16 @@ fn record_post_pass(
 }
 
 impl Renderer {
+    /// Upload les instances d'impostors de galaxies (statiques :
+    /// rechargées uniquement quand le méta change).
+    pub fn write_galaxies(&mut self, queue: &Queue, data: &[GalaxyInstGpu]) {
+        let n = data.len().min(MAX_GALAXIES);
+        if n > 0 {
+            queue.write_buffer(&self.galaxy_buf, 0, bytemuck::cast_slice(&data[..n]));
+        }
+        self.galaxy_count = n as u32;
+    }
+
     /// Met à jour les couloirs de météores visibles dans le fond.
     /// `data` est tronqué à [`MAX_METEORS`].
     pub fn write_meteors(&self, queue: &Queue, data: &[MeteorGpu]) {
@@ -557,6 +591,47 @@ impl Renderer {
             ],
         });
 
+        // impostors de galaxies : globals + storage d'instances statiques
+        let galaxy_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("galaxy_bgl"),
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::VERTEX | ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let galaxy_buf = device.create_buffer(&BufferDescriptor {
+            label: Some("galaxies"),
+            size: (MAX_GALAXIES as u64) * std::mem::size_of::<GalaxyInstGpu>() as u64,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let galaxy_bg = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("galaxy_bg"),
+            layout: &galaxy_bgl,
+            entries: &[
+                BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: galaxy_buf.as_entire_binding() },
+            ],
+        });
+
         // système planétaire : uniform sys + instances planètes (storage)
         let sys_bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: Some("sys_bgl"),
@@ -658,6 +733,7 @@ impl Renderer {
         let agg_mod = mk_module("aggregate");
         let links_mod = mk_module("links");
         let post_mod = mk_module("post");
+        let galaxy_mod = mk_module("galaxy");
 
         let scene_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("scene_pl"),
@@ -743,6 +819,30 @@ impl Renderer {
         let halo_pipeline = mk_pipe("halo", &scene_pl, &stars_mod, "vs_halo", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target);
         let agg_pipeline = mk_pipe("agg", &scene_pl, &agg_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target);
         let link_pipeline = mk_pipe("links", &scene_pl, &links_mod, "vs", Some("fs"), PrimitiveTopology::LineList, &hdr_target);
+        let galaxy_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("galaxy_pl"),
+            bind_group_layouts: &[Some(&galaxy_bgl)],
+            ..Default::default()
+        });
+        // voile ADDITIF : la galaxie lointaine est une brume ; les vraies
+        // étoiles s'ajoutent par-dessus sans occlusion
+        let galaxy_target = Some(ColorTargetState {
+            format: SCENE_FORMAT,
+            blend: Some(BlendState {
+                color: BlendComponent {
+                    src_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::One,
+                    operation: BlendOperation::Add,
+                },
+                alpha: BlendComponent {
+                    src_factor: BlendFactor::One,
+                    dst_factor: BlendFactor::One,
+                    operation: BlendOperation::Add,
+                },
+            }),
+            write_mask: ColorWrites::ALL,
+        });
+        let galaxy_pipeline = mk_pipe("galaxy", &galaxy_pl, &galaxy_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &galaxy_target);
 
         let ldr_target = Some(ColorTargetState {
             format: config.surface_format,
@@ -812,6 +912,10 @@ impl Renderer {
             sys_link_buf,
             sys_link_bg,
             sys_rings_count: 0,
+            galaxy_pipeline,
+            galaxy_buf,
+            galaxy_bg,
+            galaxy_count: 0,
             tile_buf,
             tiles: (0..MAX_TILE_SLOTS).map(|_| TileGpu::empty()).collect(),
             scene_tex,
@@ -1112,6 +1216,13 @@ impl Renderer {
                 pass.set_pipeline(&self.bg_pipeline);
                 pass.set_bind_group(0, &self.bg_bg, &[]);
                 pass.draw(0..3, 0..1);
+            }
+            // impostors de galaxies (vue lointaine) — voile additif
+            // aligné sur la base réelle du layout
+            if stage != 3 && self.galaxy_count > 0 {
+                pass.set_pipeline(&self.galaxy_pipeline);
+                pass.set_bind_group(0, &self.galaxy_bg, &[]);
+                pass.draw(0..6, 0..self.galaxy_count);
             }
             // agrégats (loin)
             let mask = if stage >= 4 { stage - 4 } else { 0xF };
