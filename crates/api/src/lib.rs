@@ -599,21 +599,29 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
     let count: i32 = node.get("count");
     let centroid: Vec<f64> = node.get("centroid");
 
-    // aggs[0] = soi-même
-    let mut aggs = vec![WireAgg {
-        code,
-        count: count as u32,
-        centroid: [
-            (centroid[0] - anchor[0]) as f32,
-            (centroid[1] - anchor[1]) as f32,
-            (centroid[2] - anchor[2]) as f32,
-        ],
-        size: (half * 2.0) as f32,
-        color: 0x8899bbff,
-        activity: 0.0,
-        flags: 0,
-        _pad: [0; 3],
-    }];
+    // aggs[0] = soi-même — SAUF pour le nœud RACINE : son « self-agg » est un
+    // blob statistique de TOUT l'univers (mélange de toutes les communautés)
+    // posé à ~400k du centre ; rendu comme une mini-nébuleuse géante il
+    // ÉCRASAIT le trou noir central en vue globale (« le trou noir se barre
+    // du centre »). La vue globale est portée par les 8 aggs d'enfants (une
+    // région cohérente chacun), jamais par la racine elle-même.
+    let mut aggs: Vec<WireAgg> = Vec::new();
+    if depth > 0 {
+        aggs.push(WireAgg {
+            code,
+            count: count as u32,
+            centroid: [
+                (centroid[0] - anchor[0]) as f32,
+                (centroid[1] - anchor[1]) as f32,
+                (centroid[2] - anchor[2]) as f32,
+            ],
+            size: (half * 2.0) as f32,
+            color: 0x8899bbff,
+            activity: 0.0,
+            flags: 0,
+            _pad: [0; 3],
+        });
+    }
     // enfants (depth+1, code >> 3 == code)
     let children = sqlx::query(
         "SELECT code, count, centroid, activity FROM nodes WHERE depth = $1 AND (code >> 3) = $2 ORDER BY count DESC LIMIT 8",
@@ -627,6 +635,21 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
         let ccount: i32 = c.get("count");
         let ccent: Vec<f64> = c.get("centroid");
         let cact: Option<f32> = c.get("activity");
+        // ENFANTS DE LA RACINE uniquement : un octant « central » mélange des
+        // étoiles de plusieurs galaxies ; son centroïde statistique tombe
+        // près de l'origine (constaté : (−14k, 359k, 34k)) et son voile
+        // géant (~300 px à la vue d'accueil) recouvre le trou noir quelque
+        // soit l'orientation. Un tel agrégat n'est PAS un objet réel : les
+        // octants dont les acteurs vivent sur la coquille (~1e6) mais dont
+        // le centroïde s'effondre vers le centre sont supprimés — les vrais
+        // octants latéraux (~1.1e6) restent, seuls porteurs légitimes du
+        // preview global avec les impostors de galaxies.
+        if depth == 0 {
+            let r2 = ccent[0] * ccent[0] + ccent[1] * ccent[1] + ccent[2] * ccent[2];
+            if r2 < (5.0e5 * 5.0e5) {
+                continue;
+            }
+        }
         aggs.push(WireAgg {
             code: ccode as u64,
             count: ccount as u32,
@@ -744,11 +767,14 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
     }
 
     // Alignement halo ↔ nuage visible : quand les étoiles sont un
-    // ÉCHANTILLON du nœud (vues galaxie), recentre l'agrégat self sur le
+    // ÉCHANTILLON du nœud (vues galaxie), recentre l'agrégat SELF sur le
     // centroïde de l'échantillon — le halo est alors exactement sur le
-    // nuage de points affiché (sinon il reste au centroïde des 5 000 repos
-    // invisibles du nœud et paraît décalé).
-    if sampled && !stars.is_empty() {
+    // nuage de points affiché. SEULEMENT sur le self-agg : depuis que la
+    // racine n'émet plus de self-agg, réindexer aveuglément « aggs[0] »
+    // écrivait le centroïde de l'ÉCHANTILLON GLOBAL (≈ centre de l'univers)
+    // sur le PREMIER ENFANT — créant un faux voile géant empilé sur le
+    // trou noir en vue d'accueil, quelle que soit l'orientation.
+    if sampled && !stars.is_empty() && depth > 0 {
         let mut sum = [0f64; 3];
         for st in &stars {
             sum[0] += st.pos[0] as f64;

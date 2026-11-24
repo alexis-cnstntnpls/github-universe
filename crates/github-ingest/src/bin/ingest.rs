@@ -29,6 +29,9 @@ enum Cmd {
         from: String,
         #[arg(long)]
         to: String,
+        /// Re-télécharge et remplace les heures marquées `repaired = FALSE` (migration 006).
+        #[arg(long, default_value_t = false)]
+        repair: bool,
     },
     /// Recalcule les scores d'activité/croissance depuis les événements stockés.
     Score,
@@ -75,10 +78,10 @@ async fn main() -> Result<()> {
     tracing::info!("base à jour (migrations appliquées)");
 
     match cli.cmd {
-        Cmd::Gharchive { from, to } => {
+        Cmd::Gharchive { from, to, repair } => {
             let from = chrono::NaiveDate::parse_from_str(&from, "%Y-%m-%d").context("--from au format AAAA-MM-JJ")?;
             let to = chrono::NaiveDate::parse_from_str(&to, "%Y-%m-%d").context("--to au format AAAA-MM-JJ")?;
-            let stats = pipeline::run_gharchive(&pool, from, to).await?;
+            let stats = pipeline::run_gharchive_with_repair(&pool, from, to, repair).await?;
             println!(
                 "OK: {hours} heures importées ({skipped} déjà complètes, {unavailable} non archivées, {errors} en erreur), {events} événements comptés, {repos} repos touchés",
                 hours = stats.hours,

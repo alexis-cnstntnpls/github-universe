@@ -40,6 +40,16 @@ pub struct InputState {
     pub pan_dy: f32,
 }
 
+/// Distance d'accueil : ASSEZ PROCHE pour que le trou noir central domine la
+/// composition (~95 px d'ombre, disque d'accrétion ~280 px) et ASSEZ À
+/// L'INTÉRIEUR de la coquille des étoiles de galaxies (~0.9-1.3 u·1e6) pour
+/// qu'aucune étoile ne puisse s'intercaler ENTRE la caméra et le trou noir :
+/// au-delà (~2.2e6), une étoile de la coquille tombait statistiquement dans
+/// la colonne de visée — son bloom recouvrait l'ombre (« le trou noir se
+/// barre du centre »). À cette distance, les étoiles de la coquille sont soit
+/// derrière la caméra, soit rejetées par le test de profondeur dans l'ombre.
+pub const HOME_DISTANCE: f64 = 1.35e6;
+
 /// État de la caméra orbitale (mode Atlas).
 #[derive(Debug, Clone, Copy)]
 pub struct AtlasState {
@@ -57,7 +67,7 @@ impl Default for AtlasState {
             target: DVec3::ZERO,
             yaw: 0.6,
             pitch: 0.35,
-            log_dist: (2.2e6f64).ln(),
+            log_dist: (HOME_DISTANCE).ln(),
             fov_y: 55f32.to_radians(),
         }
     }
@@ -132,6 +142,8 @@ pub struct Transition {
     pub duration: f64,
     pub from_pos: DVec3,
     pub from_quat: Quat,
+    pub from_target: DVec3,
+    pub from_log_dist: f64,
     pub to_pos: DVec3,
     pub to_quat: Quat,
     pub to_target: DVec3,
@@ -260,6 +272,8 @@ impl CameraRig {
                     duration: 1.1,
                     from_pos,
                     from_quat,
+                    from_target: tgt,
+                    from_log_dist: dist.ln(),
                     to_pos: self.atlas.position(),
                     to_quat: orientation_quat(yaw, pitch),
                     to_target: tgt,
@@ -281,6 +295,8 @@ impl CameraRig {
                     duration: 0.9,
                     from_pos,
                     from_quat,
+                    from_target: from_pos + self.forward() * 1000.0,
+                    from_log_dist: 0.0,
                     to_pos: from_pos,
                     to_quat: orientation_quat(yaw, pitch),
                     to_target: from_pos + self.forward() * 1000.0,
@@ -296,45 +312,118 @@ impl CameraRig {
     /// utilisateur) : la caméra reste où elle est, orientation conservée,
     /// aucune téléportation ni mouvement résiduel.
     pub fn interrupt_travel(&mut self) {
-        self.transition = None;
+        if self.transition.take().is_some() {
+            match self.mode {
+                CameraMode::Atlas => {
+                    // self.atlas.target et self.atlas.log_dist sont déjà
+                    // synchronisés à chaque frame de transition ; on garantit
+                    // l'alignement exact avec self.pos.
+                    let d = self.atlas.distance();
+                    self.atlas.target = self.pos + self.forward() * d;
+                }
+                CameraMode::Free => {
+                    self.free.pos = self.pos;
+                    self.free.vel = DVec3::ZERO;
+                }
+            }
+        }
+    }
+
+    /// Cible d'arrivée du voyage en cours (None si aucune transition).
+    pub fn travel_target(&self) -> Option<DVec3> {
+        self.transition.as_ref().map(|t| t.to_target)
+    }
+
+    /// TRUE si un voyage FlyTo ACTIF vise cette position (à 1e-6 près).
+    pub fn traveling_to(&self, p: DVec3) -> bool {
+        self.transition
+            .as_ref()
+            .map(|t| matches!(t.kind, TransitionKind::FlyTo) && (t.to_target - p).length() < 1e-6)
+            .unwrap_or(false)
+    }
+
+    /// Recale la DISTANCE d'arrivée d'un voyage FlyTo en cours sans toucher à
+    /// sa cible ni son orientation. Utilisé quand les dimensions réelles de la
+    /// destination (p.ex. le système planétaire d'un repo) deviennent
+    /// connues APRÈS le lancement du voyage : le cadrage final s'ajuste
+    /// fluidement pendant l'approche, sans téléportation.
+    pub fn adjust_travel_distance(&mut self, dist: f64) {
+        if let Some(tr) = &mut self.transition {
+            if !matches!(tr.kind, TransitionKind::FlyTo) {
+                return;
+            }
+            let d = dist.clamp(0.5, gu_spatial::UNIVERSE_HALF_EXTENT * 2.0);
+            tr.to_log_dist = d.ln();
+            let dir = {
+                let f = tr.to_quat * Vec3::NEG_Z;
+                DVec3::new(f.x as f64, f.y as f64, f.z as f64)
+            };
+            tr.to_pos = tr.to_target - dir * d;
+        }
+    }
+
+    /// Oriente la caméra d'accueil sans transition (angle libre du rig) :
+    /// appelé une fois au chargement des galaxies pour dégager l'axe de visée
+    /// du trou noir central (aucune galaxie brillante devant l'ombre).
+    pub fn set_home_orientation(&mut self, yaw: f64, pitch: f64) {
+        self.atlas.yaw = yaw;
+        self.atlas.pitch = pitch;
+        self.atlas.target = DVec3::ZERO;
+        self.quat = orientation_quat(yaw, pitch);
+        self.pos = self.atlas.position();
+    }
+
+    /// TRUE si le rig est encore en état d'accueil vierge (aucune transition,
+    /// cible origine, distance par défaut) — seule situation où l'orientation
+    /// d'accueil peut être recalculée sans téléporter l'utilisateur.
+    pub fn is_pristine_home(&self) -> bool {
+        self.transition.is_none()
+            && self.mode == CameraMode::Atlas
+            && self.atlas.target.abs_diff_eq(DVec3::ZERO, 1e-6)
+            && (self.atlas.log_dist - (HOME_DISTANCE).ln()).abs() < 1e-6
+            && (self.pos - self.atlas.position()).length() < 1e-6
     }
 
     /// Voyage cinématique vers `target` (mode Atlas : orbite autour à `approach_dist`).
     pub fn fly_to(&mut self, target: DVec3, approach_dist: f64) {
         let dur = (0.9 + (self.pos.distance(target).max(1.0)).log10().max(0.0) * 0.35)
-            .clamp(1.0, 3.5);
+            .clamp(1.0, 3.2);
         let to_quat = {
-            // oriente la caméra pour regarder la cible à l'arrivée
             let dir = (target - self.pos).normalize_or_zero();
             let (yaw, pitch) = dir_to_yaw_pitch(dir);
             orientation_quat(yaw, pitch)
         };
         match self.mode {
             CameraMode::Atlas => {
-                self.atlas.target = target;
-                // conserve yaw/pitch courants, anime la distance
-                self.atlas.set_distance(approach_dist);
-                let to_pos = self.atlas.position();
+                let to_log_dist = approach_dist
+                    .clamp(0.5, gu_spatial::UNIVERSE_HALF_EXTENT * 2.0)
+                    .ln();
+                let to_pos = target - self.atlas.direction() * to_log_dist.exp();
                 self.transition = Some(Transition {
                     t: 0.0,
                     duration: dur,
                     from_pos: self.pos,
                     from_quat: self.quat,
+                    from_target: self.atlas.target,
+                    from_log_dist: self.atlas.log_dist,
                     to_pos,
-                    to_quat: self.quat, // on garde l'orientation en atlas
+                    to_quat: self.quat,
                     to_target: target,
-                    to_log_dist: self.atlas.log_dist,
+                    to_log_dist,
                     to_mode: self.mode,
                     kind: TransitionKind::FlyTo,
                 });
             }
             CameraMode::Free => {
                 self.free.pos = self.pos;
+                self.free.vel = DVec3::ZERO;
                 self.transition = Some(Transition {
                     t: 0.0,
                     duration: dur,
                     from_pos: self.pos,
                     from_quat: self.quat,
+                    from_target: self.pos + self.forward() * 1000.0,
+                    from_log_dist: 0.0,
                     to_pos: target + dir_from_yaw_pitch(0.6, 0.35) * approach_dist,
                     to_quat,
                     to_target: target,
@@ -356,15 +445,29 @@ impl CameraRig {
         if let Some(tr) = &mut self.transition {
             tr.t += dt;
             let k = smootherstep(tr.t / tr.duration);
-            self.pos = tr.from_pos.lerp(tr.to_pos, k);
             self.quat = tr.from_quat.slerp(tr.to_quat, k as f32).normalize();
-            if self.mode == CameraMode::Atlas {
-                self.atlas.target = self.atlas.target.lerp(tr.to_target, k);
-                self.atlas.log_dist += (tr.to_log_dist - self.atlas.log_dist) * k;
+            if self.mode == CameraMode::Atlas && tr.kind == TransitionKind::FlyTo {
+                // Interpolation logarithmique de la distance + linéaire de la cible :
+                // approche douce à travers 5 ordres de grandeur sans téléportation.
+                self.atlas.target = tr.from_target.lerp(tr.to_target, k);
+                self.atlas.log_dist = tr.from_log_dist + (tr.to_log_dist - tr.from_log_dist) * k;
+                self.pos = self.atlas.position();
+            } else {
+                self.pos = tr.from_pos.lerp(tr.to_pos, k);
+                if self.mode == CameraMode::Atlas {
+                    self.atlas.target = tr.from_target.lerp(tr.to_target, k);
+                    self.atlas.log_dist = tr.from_log_dist + (tr.to_log_dist - tr.from_log_dist) * k;
+                }
             }
             if tr.t >= tr.duration {
                 self.pos = tr.to_pos;
                 self.quat = tr.to_quat;
+                if self.mode == CameraMode::Atlas {
+                    self.atlas.target = tr.to_target;
+                    self.atlas.log_dist = tr.to_log_dist;
+                } else {
+                    self.free.pos = tr.to_pos;
+                }
                 let mode = tr.to_mode;
                 self.transition = None;
                 self.mode = mode;
@@ -594,6 +697,28 @@ mod tests {
         assert!(!info.transitioning);
         assert!((DVec3::from(info.target) - tgt).length() < 1e-6);
         assert!((info.distance - 500.0).abs() / 500.0 < 1e-3);
+    }
+
+    #[test]
+    fn cancel_travel_stays_in_place() {
+        let mut rig = CameraRig::new();
+        rig.atlas.set_distance(500_000.0);
+        rig.update(0.016, &InputState::default());
+        let tgt = DVec3::new(500_000.0, 200_000.0, -300_000.0);
+        rig.fly_to(tgt, 200.0);
+        for _ in 0..20 {
+            rig.update(1.0 / 60.0, &InputState::default());
+        }
+        let pos_before = rig.position();
+        rig.interrupt_travel();
+        rig.update(1.0 / 60.0, &InputState::default());
+        let pos_after = rig.position();
+        assert!(
+            (pos_after - pos_before).length() < 1.0,
+            "annuler le voyage ne doit pas téléporter: {:?} vs {:?}",
+            pos_before,
+            pos_after
+        );
     }
 
     #[test]

@@ -57,6 +57,23 @@ fn fs_blur(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(sum, 1.0);
 }
 
+// Passe 2b : upsample tent-filter 9 taps (additif vers le niveau supérieur)
+@fragment
+fn fs_upsample(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = frag.xy / P.resolution;
+    let d = P.texel * 1.25;
+    var s = textureSampleLevel(tex, samp, uv, 0.0).rgb * 4.0;
+    s += textureSampleLevel(tex, samp, uv + vec2<f32>(-d.x, 0.0), 0.0).rgb * 2.0;
+    s += textureSampleLevel(tex, samp, uv + vec2<f32>( d.x, 0.0), 0.0).rgb * 2.0;
+    s += textureSampleLevel(tex, samp, uv + vec2<f32>(0.0, -d.y), 0.0).rgb * 2.0;
+    s += textureSampleLevel(tex, samp, uv + vec2<f32>(0.0,  d.y), 0.0).rgb * 2.0;
+    s += textureSampleLevel(tex, samp, uv + vec2<f32>(-d.x, -d.y), 0.0).rgb;
+    s += textureSampleLevel(tex, samp, uv + vec2<f32>( d.x, -d.y), 0.0).rgb;
+    s += textureSampleLevel(tex, samp, uv + vec2<f32>(-d.x,  d.y), 0.0).rgb;
+    s += textureSampleLevel(tex, samp, uv + vec2<f32>( d.x,  d.y), 0.0).rgb;
+    return vec4<f32>((s / 16.0) * P.params.x, 1.0);
+}
+
 // Passe 3 : composition finale → swapchain (LDR)
 @group(1) @binding(0) var bloom_tex: texture_2d<f32>;
 

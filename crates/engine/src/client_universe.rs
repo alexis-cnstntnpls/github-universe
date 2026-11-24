@@ -11,7 +11,7 @@
 use glam::{DVec3, Vec3};
 use gu_data_model::wire::{RegionTile, WireAgg, WireStar};
 use gu_data_model::{GalaxyInfo, RepoId, UniverseMeta};
-use gu_renderer::{AggInstGpu, DrawList, LinkDraw, StarDraw, StarInstGpu, MAX_TILE_SLOTS};
+use gu_renderer::{AggInstGpu, DrawList, LinkDraw, LinkVertGpu, StarDraw, StarInstGpu, MAX_TILE_SLOTS};
 use gu_spatial::{screen_size_px, Frustum, NodeCode, Ray, UNIVERSE_HALF_EXTENT};
 
 /// Bit « étoile échantillonnée » (nuage de forme d'une galaxie lointaine).
@@ -531,7 +531,7 @@ impl ClientUniverse {
     pub fn gpu_buffers(
         &self,
         code: NodeCode,
-    ) -> (Vec<StarInstGpu>, Vec<AggInstGpu>, Vec<f32>) {
+    ) -> (Vec<StarInstGpu>, Vec<AggInstGpu>, Vec<LinkVertGpu>) {
         let Some(tile) = self.tiles.get(&code) else { return (vec![], vec![], vec![]) };
         let stars: Vec<StarInstGpu> = tile
             .stars
@@ -548,6 +548,15 @@ impl ClientUniverse {
                 _pad: 0,
             })
             .collect();
+        let tile_comm: u32 = if let Some(first) = tile.stars.first() {
+            if tile.stars.iter().all(|s| s.community == first.community) {
+                first.community as u32 + 1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let aggs: Vec<AggInstGpu> = tile
             .aggs
             .iter()
@@ -557,15 +566,25 @@ impl ClientUniverse {
                 activity: a.activity,
                 count_log: (a.count as f32 + 1.0).log10(),
                 flags: a.flags as u32,
+                community: tile_comm,
+                _pad: [0; 3],
             })
             .collect();
         // liens : lignes entre étoiles de la tuile (positions relatives à l'ancre)
-        let pos_of: HashMap<u64, [f32; 3]> = tile.stars.iter().map(|s| (s.id, s.pos)).collect();
+        let star_of: HashMap<u64, ([f32; 3], u16)> =
+            tile.stars.iter().map(|s| (s.id, (s.pos, s.community))).collect();
         let mut links = Vec::new();
         for l in &tile.links {
-            if let (Some(a), Some(b)) = (pos_of.get(&l.a), pos_of.get(&l.b)) {
-                links.extend_from_slice(&[a[0], a[1], a[2], l.weight]);
-                links.extend_from_slice(&[b[0], b[1], b[2], l.weight]);
+            if let (Some(&(a, ca)), Some(&(b, cb))) = (star_of.get(&l.a), star_of.get(&l.b)) {
+                let comm = if ca == cb { ca as u32 + 1 } else { 0 };
+                links.push(LinkVertGpu {
+                    pos_w: [a[0], a[1], a[2], l.weight],
+                    meta: [comm, 0, 0, 0],
+                });
+                links.push(LinkVertGpu {
+                    pos_w: [b[0], b[1], b[2], l.weight],
+                    meta: [comm, 0, 0, 0],
+                });
             }
         }
         (stars, aggs, links)
@@ -684,8 +703,8 @@ impl ClientUniverse {
                                 budget -= take as usize;
                             }
                         }
-                        // liens (tuiles profondes uniquement)
-                        if !t.links.is_empty() && px > params.split_px * 0.5 && t.slot.is_some() {
+                        // liens (tuiles profondes uniquement — évite le fouillis en vue globale)
+                        if !t.links.is_empty() && px > params.split_px * 1.4 && code.depth >= 4 && t.slot.is_some() {
                             draws.link_draws.push(LinkDraw {
                                 slot: slot as u32,
                                 first_vertex: 0,
@@ -723,9 +742,20 @@ impl ClientUniverse {
 
     /// Picking CPU : rayon → meilleure étoile (par angle angulaire).
 
+    fn star_passes_filter(s: &WireStar, filter_langs: &[u32], filter_min_stars_log: f32) -> bool {
+        if !filter_langs.is_empty() && !filter_langs.contains(&(s.lang as u32)) {
+            return false;
+        }
+        if (s.stars_log as f32) < filter_min_stars_log {
+            return false;
+        }
+        true
+    }
+
     /// Picking en espace écran : On teste toutes les étoiles affichables de la
-    /// frame (à l'exclusion des échantillons de forme) contre le curseur en
-    /// pixels ; puis, à défaut, les galaxies (clic sur le disque projeté).
+    /// frame (tuiles rendues uniquement, filtres actifs respectés, tri par
+    /// distance écran puis profondeur) ; puis, à défaut, les galaxies.
+    #[allow(clippy::too_many_arguments)]
     pub fn pick_screen(
         &self,
         px: f32,
@@ -737,34 +767,57 @@ impl ClientUniverse {
         proj_scale: f32,
         star_scale: f32,
         focus: Option<super::FocusGalaxy>,
+        filter_langs: &[u32],
+        filter_min_stars_log: f32,
     ) -> Option<ScreenPick> {
-        let mut best_d2 = PICK_RADIUS_PX * PICK_RADIUS_PX;
-        let mut best: Option<(RepoId, [f64; 3], f32, f32)> = None; // id, pos, size bonus, sx
+        let mut best: Option<(RepoId, [f64; 3], f32, f32)> = None; // id, pos, d2, depth_z
         for tile in self.tiles.values() {
+            if tile.slot.is_none() {
+                continue; // tuile non rendue
+            }
             for s in &tile.stars {
                 if s.flags & gu_api_sampled_flag() != 0 {
                     continue; // preview de forme, pas cliquable
+                }
+                if !Self::star_passes_filter(s, filter_langs, filter_min_stars_log) {
+                    continue;
                 }
                 let world = [
                     tile.anchor[0] + s.pos[0] as f64,
                     tile.anchor[1] + s.pos[1] as f64,
                     tile.anchor[2] + s.pos[2] as f64,
                 ];
-                // ISOLATION PAR IDENTITÉ (même filtre que le rendu et les
-                // labels : rendu/labels/picking partagent la visibilité)
                 if let Some(f) = focus {
                     if s.community as u32 != f.community {
                         continue;
                     }
                 }
                 let rel = (DVec3::from(world) - cam_pos).as_vec3();
-                let Some((sx, sy, _)) = gu_spatial::project(rel, view_proj, width, height) else { continue };
+                let dist = rel.length().max(1.0);
+                let mut base_px = (s.size * star_scale * proj_scale / dist).clamp(1.1, 46.0);
+                if focus.is_some() {
+                    base_px = (base_px * 2.5).clamp(1.2, 64.0);
+                }
+                let hit_r = PICK_RADIUS_PX.max(base_px * 0.75);
+                let Some((sx, sy, sz)) = gu_spatial::project(rel, view_proj, width, height) else { continue };
                 let dx = sx - px;
                 let dy = sy - py;
                 let d2 = dx * dx + dy * dy;
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best = Some((s.id, world, s.size, sx));
+                if d2 < hit_r * hit_r {
+                    let better = match best {
+                        None => true,
+                        Some((_, _, bd2, bsz)) => {
+                            // si deux étoiles se superposent à l'écran, la plus proche (sz) gagne
+                            if (d2 - bd2).abs() < 25.0 {
+                                sz < bsz
+                            } else {
+                                d2 < bd2
+                            }
+                        }
+                    };
+                    if better {
+                        best = Some((s.id, world, d2, sz));
+                    }
                 }
             }
         }
@@ -854,6 +907,7 @@ impl ClientUniverse {
     /// Labels contextuels : ne labellise une étoile que si son sprite est
     /// réellement résolu à l'écran (même géométrie que le vertex shader) ;
     /// sinon, propose les noms des galaxies visibles (vue éloignée).
+    #[allow(clippy::too_many_arguments)]
     pub fn label_candidates(
         &self,
         cam_pos: DVec3,
@@ -864,24 +918,22 @@ impl ClientUniverse {
         proj_scale: f32,
         star_scale: f32,
         focus: Option<super::FocusGalaxy>,
+        filter_langs: &[u32],
+        filter_min_stars_log: f32,
     ) -> Vec<(RepoId, String, f32, f32, u8)> {
-        // vue galaxie isolée : les noms des étoiles sont TOUJOURS présents
-        // (l'utilisateur doit lire la galaxie) → seuil beaucoup plus bas.
         let min_sprite_px = if focus.is_some() { 2.4 } else { 7.0 };
         let mut out: Vec<(RepoId, String, f32, f32, f32, u8)> = Vec::new();
         for tile in self.tiles.values() {
+            if tile.slot.is_none() {
+                continue; // uniquement les tuiles rendues
+            }
             for (i, s) in tile.stars.iter().enumerate() {
-                let world = [
-                    tile.anchor[0] + s.pos[0] as f64,
-                    tile.anchor[1] + s.pos[1] as f64,
-                    tile.anchor[2] + s.pos[2] as f64,
-                ];
                 if s.flags & gu_api_sampled_flag() != 0 {
-                    continue; // échantillon de forme : pas de label
+                    continue;
                 }
-                // ISOLATION PAR IDENTITÉ : une étoile appartient à la vue
-                // isolée si et seulement si son community_id RÉEL correspond
-                // (jamais une sphère géométrique — audit P0 navigation).
+                if !Self::star_passes_filter(s, filter_langs, filter_min_stars_log) {
+                    continue;
+                }
                 let in_focus = match focus {
                     Some(f) => s.community as u32 == f.community,
                     None => false,
@@ -889,53 +941,69 @@ impl ClientUniverse {
                 if focus.is_some() && !in_focus {
                     continue;
                 }
+                let world = [
+                    tile.anchor[0] + s.pos[0] as f64,
+                    tile.anchor[1] + s.pos[1] as f64,
+                    tile.anchor[2] + s.pos[2] as f64,
+                ];
                 let rel = (DVec3::from(world) - cam_pos).as_vec3();
-                // taille apparente (même calcul que le vertex shader étoiles)
                 let dist = rel.length().max(1.0);
                 let mut base_px =
-                    (s.size as f32 * star_scale * proj_scale / dist as f32).clamp(1.0, 512.0);
-                // le shader applique la SURBRILLANCE ×2.6 aux étoiles de la
-                // vue isolée : les labels doivent suivre le rendu réel
-                // (picking, labels et rendu partagent la visibilité)
+                    (s.size * star_scale * proj_scale / dist).clamp(1.1, 46.0);
                 if in_focus {
-                    base_px = (base_px * 2.6).clamp(1.0, 64.0);
+                    base_px = (base_px * 2.5).clamp(1.2, 64.0);
                 }
-                // sprite cœur/halo visible
                 let halo_gate = ((base_px - 2.0) / 4.0).clamp(0.0, 1.0);
-                let sprite_px = (base_px * 1.6).max(base_px * (1.6 + 1.2 * halo_gate));
+                let sprite_px = (base_px * 1.55).max(base_px * (1.8 + 1.1 * halo_gate));
                 if sprite_px < min_sprite_px {
-                    continue; // l'étoile n'est pas encore distinguable : pas de label
+                    continue;
                 }
                 if let Some((sx, sy, _z)) = gu_spatial::project(rel, view_proj, width, height) {
                     let name = tile.names.get(i).cloned().unwrap_or_default();
                     if name.is_empty() {
-                        continue; // pas de nom disponible à cette profondeur : pas de label
+                        continue;
                     }
                     out.push((s.id, name, sx, sy, sprite_px * (0.5 + s.intensity), 0));
                 }
             }
         }
         out.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
-        out.truncate(budget);
-        if out.is_empty() && focus.is_none() {
-            // vue éloignée : noms des galaxies visibles à la place
-            // (en vue galaxie isolée, les autres galaxies sont masquées :
-            //  leurs labels n'ont pas de sens)
+        // Anti-chevauchement écran pour garder les labels lisibles
+        let mut kept: Vec<(RepoId, String, f32, f32, f32, u8)> = Vec::with_capacity(budget);
+        for item in out {
+            if kept.len() >= budget {
+                break;
+            }
+            let overlaps = kept.iter().any(|k| (k.2 - item.2).abs() < 86.0 && (k.3 - item.3).abs() < 22.0);
+            if !overlaps {
+                kept.push(item);
+            }
+        }
+        if kept.is_empty() && focus.is_none() {
+            let mut gals: Vec<(RepoId, String, f32, f32, f32, u8)> = Vec::new();
             for g in &self.galaxies {
                 let rel = (DVec3::from(g.centroid) - cam_pos).as_vec3();
                 let dist = rel.length().max(1.0);
-                let screen_r = g.radius as f32 * proj_scale / dist as f32;
+                let screen_r = g.radius as f32 * proj_scale / dist;
                 if screen_r < 12.0 || screen_r > width.max(height) * 1.5 {
                     continue;
                 }
                 if let Some((sx, sy, _z)) = gu_spatial::project(rel, view_proj, width, height) {
-                    out.push((g.id as RepoId, g.label.clone(), sx, sy, screen_r, 1));
+                    gals.push((g.id as RepoId, g.label.clone(), sx, sy, screen_r, 1));
                 }
             }
-            out.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
-            out.truncate(16);
+            gals.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
+            for item in gals {
+                if kept.len() >= 16 {
+                    break;
+                }
+                let overlaps = kept.iter().any(|k| (k.2 - item.2).abs() < 110.0 && (k.3 - item.3).abs() < 26.0);
+                if !overlaps {
+                    kept.push(item);
+                }
+            }
         }
-        out.into_iter().map(|(id, n, x, y, _, k)| (id, n, x, y, k)).collect()
+        kept.into_iter().map(|(id, n, x, y, _, k)| (id, n, x, y, k)).collect()
     }
 }
 
