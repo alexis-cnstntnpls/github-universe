@@ -539,13 +539,19 @@ export default function App() {
       await gu.createApp('scene', { bloom: true, auto_quality: true, ...(auto ? { debug_offscreen: true } : {}) });
       gu.onStats(setEngineStats);
       gu.onLabels(setLabels);
+      gu.onRepoNavigation((id) => { setSelectedGalaxy(null); setSelectedRepo(id); });
       gu.onPick((h) => {
         setPicked(h);
-        if (h) {
+        // Rust already applies the typed selection; never treat a galaxy ID as a repo ID.
+        if (h?.kind === 1) {
+          setSelectedRepo(null);
+          setSelectedGalaxy(Number(h.id));
+        } else if (h) {
+          setSelectedGalaxy(null);
           setSelectedRepo(h.id);
-          gu.select(BigInt(h.id));
         } else {
-          gu.select(null);
+          setSelectedRepo(null);
+          setSelectedGalaxy(null);
         }
       });
       gu.onError((m) => setError(m));
@@ -780,8 +786,7 @@ export default function App() {
         } else if (hit) {
           // ÉTOILE ou PLANÈTE (kinds 0 et 2) : les deux ciblent un repo —
           // une planète voyage vers l'étoile canonique du repo lié.
-          setSelectedRepo((hit as PickHit).id);
-          gu.flyToRepo(BigInt((hit as PickHit).id));
+          void gu.navigateRepo(hit.id);
         } else {
           setSelectedRepo(null);
           gu.select(null);
@@ -902,7 +907,7 @@ export default function App() {
   return (
     <div className="explore">
       <canvas id="scene" ref={canvasRef} />
-      <Labels labels={labels} galaxyFocus={selectedGalaxy !== null} />
+      <Labels labels={labels} galaxyFocus={engineStats?.focus_id != null} />
       <Hud
         stats={engineStats}
         meta={meta}
@@ -930,14 +935,12 @@ export default function App() {
         <GalaxyPanel
           galaxyId={selectedGalaxy}
           onOpenRepo={(id) => {
-            setSelectedGalaxy(null);
-            setSelectedRepo(id);
-            gu.flyToRepo(BigInt(id));
+            void gu.navigateRepo(id);
           }}
           onClose={() => setSelectedGalaxy(null)}
         />
       )}
-      {selectedRepo !== null && <RepoPanel repoId={selectedRepo} onClose={() => setSelectedRepo(null)} />}
+      {selectedRepo !== null && <RepoPanel repoId={selectedRepo} onClose={() => { setSelectedRepo(null); gu.select(null); }} />}
     </div>
   );
 }

@@ -276,7 +276,6 @@ impl ClientUniverse {
         }
         self.pending.remove(&code);
         self.tile_last_use.insert(code, self.frame_no);
-        self.evict_cpu_tiles();
         self.tiles.insert(code, Tile {
             code,
             anchor: tile.anchor,
@@ -287,6 +286,7 @@ impl ClientUniverse {
             slot: None,
             self_agg,
         });
+        self.evict_cpu_tiles();
         Ok(n)
     }
 
@@ -335,8 +335,10 @@ impl ClientUniverse {
         let slot = if let Some(s) = self.free_slots.pop_front() {
             s
         } else {
-            // éviction LRU : premier slot occupé
-            let victim = self.slot_of.iter().next().map(|(c, s)| (*c, *s));
+            // Evict the least recently used non-root GPU tile, not a random HashMap entry.
+            let victim = self.slot_of.iter().filter(|(c, _)| **c != NodeCode::ROOT)
+                .min_by_key(|(c, _)| (self.tile_last_use.get(*c).copied().unwrap_or(0), std::cmp::Reverse(c.depth), c.code))
+                .map(|(c, s)| (*c, *s));
             match victim {
                 Some((c, s)) => {
                     self.slot_of.remove(&c);
@@ -501,7 +503,8 @@ impl ClientUniverse {
             .keys()
             .map(|c| (*c, self.tile_last_use.get(c).copied().unwrap_or(0)))
             .collect();
-        order.sort_by_key(|(_, u)| *u);
+        // Keep the root and the most recently touched tile when timestamps tie.
+        order.sort_by_key(|(code, u)| (*u, std::cmp::Reverse(code.depth), code.code));
         let excess = self.tiles.len().saturating_sub(limit);
         for (code, _) in order.into_iter().take(excess) {
             self.release_slot(&code);
@@ -676,8 +679,12 @@ impl ClientUniverse {
                         }
                     } else {
                         draws.slot_fades.push((slot as u32, 0.0));
-                        // dessine l'agrégat self dès qu'il occupe au moins ~1px
-                        if px > 1.0 && budget > 0 {
+                        // A fully resolved leaf already has its real stars. Drawing its
+                        // aggregate too creates false luminous blobs and redundant draws.
+                        let resolved_leaf = !has_children && px > params.star_px
+                            && !t.stars.is_empty() && t.stars.len() <= budget
+                            && t.stars.iter().all(|s| s.flags & FLAG_SAMPLED == 0);
+                        if !resolved_leaf && px > 1.0 && budget > 0 {
                             draws.agg_draws.push(StarDraw {
                                 slot: slot as u32,
                                 first_instance: 0,
@@ -695,11 +702,14 @@ impl ClientUniverse {
                                     first_instance: 0,
                                     instance_count: take,
                                 });
-                                draws.halo_draws.push(StarDraw {
-                                    slot: slot as u32,
-                                    first_instance: 0,
-                                    instance_count: take,
-                                });
+                                // The halo shader discards all preview stars; skip the draw entirely.
+                                if t.stars[..take as usize].iter().any(|s| s.flags & FLAG_SAMPLED == 0) {
+                                    draws.halo_draws.push(StarDraw {
+                                        slot: slot as u32,
+                                        first_instance: 0,
+                                        instance_count: take,
+                                    });
+                                }
                                 budget -= take as usize;
                             }
                         }

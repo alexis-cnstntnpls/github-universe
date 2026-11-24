@@ -42,15 +42,18 @@ export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Pr
   useEffect(() => {
     if (!q.trim()) {
       setHits(null);
+      setSearching(false);
       return;
     }
+    let active = true;
     setSearching(true);
     const t = setTimeout(async () => {
       const r = await api.search(q.trim());
+      if (!active) return;
       setHits(r?.hits ?? []);
       setSearching(false);
     }, 200);
-    return () => clearTimeout(t);
+    return () => { active = false; clearTimeout(t); };
   }, [q]);
 
   const applyFilters = (l: number[], log10stars: number) => {
@@ -61,16 +64,7 @@ export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Pr
   const goHit = async (h: SearchHit) => {
     setHits(null);
     setQ('');
-    // Position réelle connue (champ pos de l'API) : vol cinématique direct,
-    // puis sélection. La tuile contenant l'étoile est streamée pendant le vol.
-    const dist = Math.max(1_500, Math.min(150_000, Math.pow(10, 2 + Math.log10(h.stars + 1)) * 30));
-    gu.flyToPos(h.pos[0], h.pos[1], h.pos[2], dist);
-    gu.select(BigInt(h.id));
-    // Si le repo n'était pas indexé (pos = 0,0,0) : récupération à la demande.
-    if (h.pos[0] === 0 && h.pos[1] === 0 && h.pos[2] === 0) {
-      const r = await api.fetchRepo(h.name);
-      if (r?.hit) gu.flyToRepo(BigInt(r.hit.id));
-    }
+    await gu.navigateRepo(h.id, h.pos);
   };
 
   const toggleLang = (id: number) => {

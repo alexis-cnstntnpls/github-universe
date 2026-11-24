@@ -36,10 +36,13 @@ export default function RepoPanel({ repoId, onClose }: Props) {
   useEffect(() => {
     setRepo(null);
     setMissing(false);
+    let active = true;
     void api.repo(repoId).then((r) => {
+      if (!active) return;
       if (r) setRepo(r);
       else setMissing(true);
     });
+    return () => { active = false; };
   }, [repoId]);
 
   return (
@@ -96,9 +99,7 @@ export default function RepoPanel({ repoId, onClose }: Props) {
                     key={String(s.id)}
                     className="similar-item"
                     onClick={() => {
-                      try {
-                        gu.flyToRepo(BigInt(s.id));
-                      } catch {}
+                      void gu.navigateRepo(s.id);
                     }}
                   >
                     <span className="hit-name">{s.name}</span>
@@ -119,7 +120,7 @@ export default function RepoPanel({ repoId, onClose }: Props) {
                     key={String(r.id)}
                     className="similar-item"
                     onClick={() => {
-                      try { gu.flyToRepo(BigInt(r.id)); } catch {}
+                      void gu.navigateRepo(r.id);
                     }}
                   >
                     <span className="hit-name">{r.name}</span>
@@ -135,13 +136,14 @@ export default function RepoPanel({ repoId, onClose }: Props) {
               <pre className="readme">{repo.readme_excerpt}</pre>
             </>
           )}
+          {!repo.pos.some(v => v !== 0) && <div className="hint">Repository observé, pas encore positionné dans l’univers.</div>}
           <div className="repo-actions">
             <a className="chip" href={repo.html_url} target="_blank" rel="noreferrer">Voir sur GitHub ↗</a>
             <button
               className="chip"
-              onClick={() => {
-                gu.flyToPos(repo.pos[0], repo.pos[1], repo.pos[2], 800);
-              }}
+              disabled={!repo.pos.some(v => v !== 0)}
+              title={repo.pos.some(v => v !== 0) ? undefined : 'Repository observé mais pas encore positionné'}
+              onClick={() => { void gu.navigateRepo(repo.id, repo.pos); }}
             >
               ✈Aller à sa position
             </button>

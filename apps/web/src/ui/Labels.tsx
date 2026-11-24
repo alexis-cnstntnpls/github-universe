@@ -23,19 +23,23 @@ export default function Labels({ labels, galaxyFocus = false }: Props) {
   const kx = rect.width / canvas.width;
   const ky = rect.height / canvas.height;
 
-  // anti-collision simple : on ne garde qu'un label par zone de (CELL) px
-  const placed: { l: LabelHit; x: number; y: number }[] = [];
-  const CELL = galaxyFocus ? 130 : 92;
-  const ROW = galaxyFocus ? 34 : 28;
-  const seen = new Set<string>();
-  for (const l of [...labels].sort((a, b) => (b.kind ?? 0) - (a.kind ?? 0) || (b.name.length < a.name.length ? -1 : 1))) {
+  // Check actual approximate text rectangles, not just anchor cells.
+  // Keep the engine's priority ordering and avoid overlapping long galaxy names.
+  const placed: { l: LabelHit; x: number; y: number; box: [number, number, number, number] }[] = [];
+  for (const l of labels) {
     const x = l.x * kx;
     const y = l.y * ky;
-    if (x < 0 || y < 0 || x > rect.width || y > rect.height) continue;
-    const key = `${Math.floor(x / CELL)}:${Math.floor(y / ROW)}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    placed.push({ l, x, y });
+    const galaxy = l.kind === 1;
+    const size = galaxy ? 12 : galaxyFocus ? 13.5 : 11;
+    const w = Math.min(340, l.name.length * size * (galaxy ? 0.76 : 0.61) + 16);
+    const h = size + 9;
+    const left = galaxy ? x : x - w / 2;
+    const top = galaxy ? y - h / 2 : y - h * 1.4;
+    const box: [number, number, number, number] = [left, top, left + w, top + h];
+    if (box[0] < 6 || box[1] < 54 || box[2] > rect.width - 6 || box[3] > rect.height - 36) continue;
+    if (placed.some(({box: b}) => box[0] < b[2] + 6 && box[2] + 6 > b[0] && box[1] < b[3] + 4 && box[3] + 4 > b[1])) continue;
+    if (placed.some(({l: other}) => other.kind === l.kind && other.id === l.id)) continue;
+    placed.push({ l, x, y, box });
   }
 
   return (
