@@ -2,88 +2,232 @@
 //! clustering/positionnement (gu-universe) → persistance PostgreSQL (positions
 //! stables, nœuds d'octree, relations).
 
-use crate::gharchive::{fetch_hour, hours_between, HourlyEvents};
+use crate::gharchive::{fetch_hour, hours_between, HourFetch, HourlyEvents};
 use crate::rest::{GitHubClient, SearchHitRaw};
 use crate::{activity_score, growth_score};
 use anyhow::{Context, Result};
 use gu_data_model::{language_color, StarFlags};
 use gu_spatial::{NodeCode, Octree, OctreeNode};
 use gu_universe::{knn_graph, layout_universe, RepoFeatures, Tfidf};
-use sqlx::{PgPool, Row};
+use sqlx::{PgPool, QueryBuilder, Row};
 use std::collections::HashMap;
 
 pub struct IngestStats {
+    /// heures RÉELLEMENT importées cette exécution
     pub hours: usize,
+    /// heures déjà `complete` lors d'un import précédent → non retéléchargées
+    pub skipped: usize,
+    /// heures indisponibles (404 : pas encore archivées) et en erreur réseau
+    pub unavailable: usize,
+    pub errors: usize,
+    /// événements comptés des heures importées cette exécution
     pub events: u64,
     pub repos_touched: usize,
 }
 
+/// Statut d'une heure dans `ingest_hours`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HourStatus {
+    /// agrégats persistés, complète — jamais retéléchargée sans force
+    Complete,
+    /// 404 : l'archive n'existe pas encore — retentée au prochain import
+    Unavailable,
+    /// échec réseau/décompression — retentée au prochain import
+    Error,
+}
+
+/// Accès test au statut d'une heure (tests d'intégration idempotence).
+#[cfg(feature = "integration")]
+pub async fn hour_status_for_test(pool: &PgPool, hour: chrono::DateTime<chrono::Utc>) -> Option<HourStatus> {
+    hour_status(pool, hour).await.expect("lecture ingest_hours")
+}
+
+async fn hour_status(pool: &PgPool, hour: chrono::DateTime<chrono::Utc>) -> Result<Option<HourStatus>> {
+    let row = sqlx::query("SELECT status FROM ingest_hours WHERE hour = $1")
+        .bind(hour)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.and_then(|r| match r.get::<String, _>("status").as_str() {
+        "complete" => Some(HourStatus::Complete),
+        "unavailable" => Some(HourStatus::Unavailable),
+        "error" => Some(HourStatus::Error),
+        _ => None,
+    }))
+}
+
+async fn set_hour_status(
+    tx: &mut sqlx::PgConnection,
+    hour: chrono::DateTime<chrono::Utc>,
+    status: HourStatus,
+    repos: usize,
+    events: i64,
+) -> Result<()> {
+    let label = match status {
+        HourStatus::Complete => "complete",
+        HourStatus::Unavailable => "unavailable",
+        HourStatus::Error => "error",
+    };
+    sqlx::query(
+        "INSERT INTO ingest_hours (hour, status, repos, events, imported_at)
+         VALUES ($1, $2, $3, $4, now())
+         ON CONFLICT (hour) DO UPDATE SET
+           status = EXCLUDED.status, repos = EXCLUDED.repos,
+           events = EXCLUDED.events, imported_at = now()",
+    )
+    .bind(hour)
+    .bind(label)
+    .bind(repos as i32)
+    .bind(events as i64)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// Taille des batchs d'insertion (repos et événements).
+const BATCH: usize = 500;
+
 /// Ingère les heures GH Archive entre deux dates (UTC, inclus).
+///
+/// IDEMPOTENT : une heure au statut `complete` est sautée ; réimporter une
+/// heure non complête REMPLACE ses agrégats (jamais d'addition). Réexécuter
+/// un import identique ne change donc JAMAIS les totaux.
 pub async fn run_gharchive(pool: &PgPool, from: chrono::NaiveDate, to: chrono::NaiveDate) -> Result<IngestStats> {
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)).build()?;
-    let mut stats = IngestStats { hours: 0, events: 0, repos_touched: 0 };
+    let mut stats = IngestStats { hours: 0, skipped: 0, unavailable: 0, errors: 0, events: 0, repos_touched: 0 };
     for (y, m, d, h) in hours_between(from, to) {
-        let agg = match fetch_hour(&client, y, m, d, h).await {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::warn!("heure {y}-{m}-{d} {h}h ignorée: {e:#}");
-                continue;
-            }
-        };
-        if agg.is_empty() {
+        let date = chrono::NaiveDate::from_ymd_opt(y, m, d).context("date invalide")?;
+        let naive = date.and_hms_opt(h, 0, 0).context("heure invalide")?;
+        let hour = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc);
+
+        // heure déjà importée complètement → ne rien retélécharger
+        if hour_status(pool, hour).await? == Some(HourStatus::Complete) {
+            stats.skipped += 1;
             continue;
         }
-        stats.hours += 1;
-        persist_hour(pool, y, m, d, h, &agg).await?;
-        stats.events += agg.values().map(|e| (e.stars + e.pushes + e.forks + e.prs + e.issues + e.releases) as u64).sum::<u64>();
-        stats.repos_touched += agg.len();
-        tracing::info!("heure {y:04}-{m:02}-{d:02}T{h:02}:00Z : {} repos, {} événements", agg.len(), stats.events);
+
+        match fetch_hour(&client, y, m, d, h).await {
+            Ok(HourFetch::Unavailable) => {
+                stats.unavailable += 1;
+                let mut tx = pool.begin().await?;
+                set_hour_status(&mut tx, hour, HourStatus::Unavailable, 0, 0).await?;
+                tx.commit().await?;
+                tracing::debug!("heure {y}-{m}-{d} {h}h : pas encore archivée");
+            }
+            Ok(HourFetch::Aggregated(agg)) => {
+                let events: i64 = agg.values().map(|e| e.total()).sum();
+                let repos = agg.len();
+                stats.hours += 1;
+                stats.events += events as u64;
+                stats.repos_touched += repos;
+                persist_hour(pool, hour, &agg).await?;
+                tracing::info!(
+                    "heure {y:04}-{m:02}-{d:02}T{h:02}:00Z : {repos} repos, {events} événements comptés"
+                );
+                // une heure sans événement compté est néanmoins COMPLETE :
+                // ne pas la retélécharger indéfiniment
+            }
+            Err(e) => {
+                stats.errors += 1;
+                tracing::warn!("heure {y}-{m}-{d} {h}h en erreur (retentée au prochain import): {e:#}");
+                // trace l'échec pour le diagnostic MAIS ne bloque pas la suite
+                if let Ok(mut tx) = pool.begin().await {
+                    if set_hour_status(&mut tx, hour, HourStatus::Error, 0, 0).await.is_ok() {
+                        let _ = tx.commit().await;
+                    }
+                }
+            }
+        }
     }
     run_score(pool).await?;
     Ok(stats)
 }
 
-async fn persist_hour(pool: &PgPool, y: i32, m: u32, d: u32, h: u32, agg: &HashMap<(u64, String), HourlyEvents>) -> Result<()> {
-    let date = chrono::NaiveDate::from_ymd_opt(y, m, d).context("date invalide")?;
-    let hour = date.and_hms_opt(h, 0, 0).context("heure invalide")?;
-    let hour = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(hour, chrono::Utc);
+/// Persiste les agrégats d'une heure de manière IDEMPOTENTE :
+/// dans UNE transaction —
+///   1. purge les agrégats précédents de cette heure (imports partiels/antérieurs) ;
+///   2. insère les nouveaux agrégats en batch ;
+///   3. upsert les repos en batch (les renommages mettent à jour
+///      name_with_owner/owner/name/html_url) ;
+///   4. marque l'heure `complete`.
+/// Réimporter la même heure donne donc exactement les mêmes totaux.
+pub async fn persist_hour(
+    pool: &PgPool,
+    hour: chrono::DateTime<chrono::Utc>,
+    agg: &HashMap<(u64, String), HourlyEvents>,
+) -> Result<()> {
     let mut tx = pool.begin().await?;
-    for ((id, name), e) in agg {
-        let (owner, repo) = name.split_once('/').unwrap_or((name.as_str(), ""));
-        sqlx::query(
-            "INSERT INTO repos (id, name_with_owner, owner, name, html_url, fetched_at)
-             VALUES ($1,$2,$3,$4,$5, now())
-             ON CONFLICT (id) DO UPDATE SET name_with_owner = EXCLUDED.name_with_owner, fetched_at = now()",
-        )
-        .bind(*id as i64)
-        .bind(name)
-        .bind(owner)
-        .bind(repo)
-        .bind(format!("https://github.com/{name}"))
-        .execute(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO repo_events_hourly (repo_id, hour, stars, pushes, forks, prs, issues, releases)
-             VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-             ON CONFLICT (repo_id, hour) DO UPDATE SET
-               stars = repo_events_hourly.stars + EXCLUDED.stars,
-               pushes = repo_events_hourly.pushes + EXCLUDED.pushes,
-               forks = repo_events_hourly.forks + EXCLUDED.forks,
-               prs = repo_events_hourly.prs + EXCLUDED.prs,
-               issues = repo_events_hourly.issues + EXCLUDED.issues,
-               releases = repo_events_hourly.releases + EXCLUDED.releases",
-        )
-        .bind(*id as i64)
+
+    // 1. remplacement : les agrégats de cette heure (import incomplet d'une
+    //    exécution précédente interrompue) sont purgés — JAMAIS additionnés
+    sqlx::query("DELETE FROM repo_events_hourly WHERE hour = $1")
         .bind(hour)
-        .bind(e.stars)
-        .bind(e.pushes)
-        .bind(e.forks)
-        .bind(e.prs)
-        .bind(e.issues)
-        .bind(e.releases)
         .execute(&mut *tx)
         .await?;
+
+    // 2. upsert des repos en batch — les renommages GitHub propagent
+    //    name_with_owner, owner, name et l'URL
+    let entries: Vec<(&u64, &String, &HourlyEvents)> = agg.iter().map(|((id, name), e)| (id, name, e)).collect();
+    for chunk in entries.chunks(BATCH) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut qb = QueryBuilder::new(
+            "INSERT INTO repos (id, name_with_owner, owner, name, html_url, fetched_at) VALUES ",
+        );
+        for (i, (id, name, _)) in chunk.iter().enumerate() {
+            let (owner, repo) = name.split_once('/').unwrap_or((name.as_str(), ""));
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push("(");
+            qb.push_bind(**id as i64);
+            qb.push(", ");
+            qb.push_bind(name.as_str());
+            qb.push(", ");
+            qb.push_bind(owner);
+            qb.push(", ");
+            qb.push_bind(repo);
+            qb.push(", ");
+            qb.push_bind(format!("https://github.com/{name}"));
+            qb.push(", now())");
+        }
+        qb.push(" ON CONFLICT (id) DO UPDATE SET name_with_owner = EXCLUDED.name_with_owner, owner = EXCLUDED.owner, name = EXCLUDED.name, html_url = EXCLUDED.html_url, fetched_at = now()");
+        qb.build()
+            .execute(&mut *tx)
+            .await?;
     }
+
+    // 3. agrégats horaires en batch (lignes purgées à l'étape 1 : insert sec)
+    for chunk in entries.chunks(BATCH) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut qb = QueryBuilder::new(
+            "INSERT INTO repo_events_hourly (repo_id, hour, stars, pushes, commits, forks, prs, issues, releases) VALUES ",
+        );
+        for (i, (id, _, e)) in chunk.iter().enumerate() {
+            if i > 0 {
+                qb.push(", ");
+            }
+            qb.push("(");
+            qb.push_bind(**id as i64);
+            qb.push(", ");
+            qb.push_bind(hour);
+            for v in [e.stars, e.pushes, e.commits, e.forks, e.prs, e.issues, e.releases] {
+                qb.push(", ");
+                qb.push_bind(v as i32);
+            }
+            qb.push(")");
+        }
+        qb.build()
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    // 4. l'heure est complète
+    let events: i64 = agg.values().map(|e| e.total()).sum();
+    set_hour_status(&mut tx, hour, HourStatus::Complete, agg.len(), events).await?;
+
     tx.commit().await?;
     Ok(())
 }
@@ -97,7 +241,7 @@ pub async fn run_score(pool: &PgPool) -> Result<u64> {
              stars_gained_30d = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '30 days'), 0),
              pushes_24h      = COALESCE((SELECT SUM(e.pushes) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '24 hours'), 0),
              activity_score  = LEAST(
-                 LN(GREATEST(COALESCE((SELECT SUM(e.stars + e.pushes + e.forks + e.prs + e.issues + e.releases) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '24 hours'), 0)
+                 LN(GREATEST(COALESCE((SELECT SUM(e.stars + e.pushes + e.commits + e.forks + e.prs + e.issues + e.releases) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '24 hours'), 0)
                     + 3 * GREATEST(COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > now() - interval '24 hours'), 0), 0), 1)) / 9.0,
                  1.0)
            WHERE EXISTS (SELECT 1 FROM repo_events_hourly e WHERE e.repo_id = r.id)"#,

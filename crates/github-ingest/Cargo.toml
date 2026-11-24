@@ -25,3 +25,7 @@ gu-spatial.workspace = true
 [[bin]]
 name = "gu-ingest"
 path = "src/bin/ingest.rs"
+
+[features]
+# tests d'intégration PostgreSQL (persist_hour idempotent, renommages)
+integration = []

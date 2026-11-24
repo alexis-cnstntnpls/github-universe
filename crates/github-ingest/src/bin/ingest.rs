@@ -64,7 +64,15 @@ async fn main() -> Result<()> {
             let from = chrono::NaiveDate::parse_from_str(&from, "%Y-%m-%d").context("--from au format AAAA-MM-JJ")?;
             let to = chrono::NaiveDate::parse_from_str(&to, "%Y-%m-%d").context("--to au format AAAA-MM-JJ")?;
             let stats = pipeline::run_gharchive(&pool, from, to).await?;
-            println!("OK: {} heures, {} événements, {} repos touchés", stats.hours, stats.events, stats.repos_touched);
+            println!(
+                "OK: {hours} heures importées ({skipped} déjà complètes, {unavailable} non archivées, {errors} en erreur), {events} événements comptés, {repos} repos touchés",
+                hours = stats.hours,
+                skipped = stats.skipped,
+                unavailable = stats.unavailable,
+                errors = stats.errors,
+                events = stats.events,
+                repos = stats.repos_touched
+            );
         }
         Cmd::Score => {
             let n = pipeline::run_score(&pool).await?;

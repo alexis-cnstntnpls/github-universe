@@ -1,96 +1,195 @@
 //! Téléchargement et parsing des fichiers horaires GH Archive
 //! (`https://data.gharchive.org/YYYY-MM-DD-H.json.gz`, gzip de lignes JSON).
+//!
+//! Sémantique de comptage (le schéma `repo_events_hourly` la reflète) :
+//! - `WatchEvent`        → star (+1)          [l'action de star depuis 2012-08]
+//! - `PushEvent`         → push (+1) et commits (+payload.size = vrais commits)
+//! - `ForkEvent`         → fork (+1)
+//! - `PullRequestEvent`  → pr (+1) uniquement si payload.action = "opened"
+//!                          (closed/reopened ne créent pas de PR)
+//! - `IssuesEvent`       → issue (+1) uniquement si payload.action = "opened"
+//! - `ReleaseEvent`      → release (+1)
+//!
+//! Ces compteurs sont un SOUS-ENSEMBLE des types d'événements GitHub :
+//! ils mesurent l'activité, pas le « total des événements GitHub ».
+//!
+//! IMPORTANT : GH Archive place `action` dans `payload`, jamais à la racine.
+//! La décompression se fait en streaming (ligne à ligne) : le contenu
+//! décompressé (souvent 100 Mo+/heure) n'est jamais matérialisé en mémoire.
 
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
-use serde::Deserialize;
+use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, BufReader};
 
 /// Événement agrégé par repo pour une heure.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HourlyEvents {
     pub stars: i64,
     pub pushes: i64,
+    pub commits: i64,
     pub forks: i64,
     pub prs: i64,
     pub issues: i64,
     pub releases: i64,
 }
 
-#[derive(Debug, Deserialize)]
-struct GhEvent {
-    #[serde(rename = "type")]
-    kind: String,
-    repo: Option<GhRepo>,
-    action: Option<String>,
+impl HourlyEvents {
+    /// Nombre d'événements comptés (toutes catégories confondues).
+    pub fn total(&self) -> i64 {
+        self.stars + self.pushes + self.forks + self.prs + self.issues + self.releases
+    }
 }
 
-#[derive(Debug, Deserialize)]
-struct GhRepo {
-    id: u64,
-    name: String, // "owner/repo"
+/// Type détecté d'une ligne d'événement, avec le comptage associé.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    Star,
+    Push { commits: i64 },
+    Fork,
+    PrOpened,
+    IssueOpened,
+    Release,
+    /// Événement reconnu mais volontairement non compté (fermeture, merge…)
+    Ignored,
+    /// Type d'événement hors périmètre (CreateEvent, DeleteEvent, …)
+    Other,
 }
 
-/// Parse une ligne JSON GH Archive. Retourne (repo_id, name, kind, counted).
-/// `counted` = true si l'événement est comptabilisé (WatchEvent = star, etc.).
-pub fn parse_event_line(line: &str) -> Option<(u64, String, &'static str, bool)> {
-    let ev: GhEvent = serde_json::from_str(line).ok()?;
-    let repo = ev.repo?;
-    let (kind, counted) = match ev.kind.as_str() {
-        "WatchEvent" => ("star", true), // un WatchEvent = un star (★)
-        "PushEvent" => ("push", true),
-        "ForkEvent" => ("fork", true),
-        "PullRequestEvent" => {
-            let opened = ev.action.as_deref() == Some("opened");
-            ("pr", opened)
+/// Résultat d'une tentative de récupération d'une heure.
+#[derive(Debug)]
+pub enum HourFetch {
+    /// Archive téléchargée et agrégée (peut être vide d'événements comptés).
+    Aggregated(HashMap<(u64, String), HourlyEvents>),
+    /// 404 : l'archive de cette heure n'existe pas (pas encore publiée).
+    /// État distinct d'une erreur : sera retentée aux import suivants.
+    Unavailable,
+}
+
+/// Extrait `action` imbriqué dans `payload` (GH Archive ne met JAMAIS action
+/// à la racine). `path` = clés éventuellement plus profondes.
+fn payload_action(payload: Option<&Value>) -> Option<&str> {
+    payload?.get("action")?.as_str()
+}
+
+/// Parse une ligne JSON GH Archive → (repo_id, name, kind).
+pub fn parse_event_line(line: &str) -> Option<(u64, String, EventKind)> {
+    let ev: Value = serde_json::from_str(line).ok()?;
+    let repo = ev.get("repo")?;
+    let id = repo.get("id")?.as_u64()?;
+    let name = repo.get("name")?.as_str()?.to_string();
+    let kind = ev.get("type")?.as_str()?;
+    let payload = ev.get("payload");
+
+    let kind = match kind {
+        "WatchEvent" => EventKind::Star, // un WatchEvent = un star (★)
+        "PushEvent" => {
+            // payload.size = nombre réel de commits poussés (plafonné à 250 par GitHub).
+            // En son absence : fallback sur le tableau commits, sinon 1.
+            let size = payload
+                .and_then(|p| p.get("size"))
+                .and_then(Value::as_i64)
+                .or_else(|| payload.and_then(|p| p.get("commits")).and_then(Value::as_array).map(|a| a.len() as i64))
+                .unwrap_or(1)
+                .max(0);
+            EventKind::Push { commits: size }
         }
-        "IssuesEvent" => {
-            let opened = ev.action.as_deref() == Some("opened");
-            ("issue", opened)
-        }
-        "ReleaseEvent" => ("release", true),
-        _ => ("other", false),
+        "ForkEvent" => EventKind::Fork,
+        "PullRequestEvent" => match payload_action(payload) {
+            Some("opened") => EventKind::PrOpened,
+            _ => EventKind::Ignored, // closed / reopened : pas de nouvelle PR
+        },
+        "IssuesEvent" => match payload_action(payload) {
+            Some("opened") => EventKind::IssueOpened,
+            _ => EventKind::Ignored, // closed / reopened / labeled : pas de nouvelle issue
+        },
+        "ReleaseEvent" => EventKind::Release,
+        _ => EventKind::Other,
     };
-    Some((repo.id, repo.name, kind, counted))
+    Some((id, name, kind))
 }
 
-/// Agrège un fichier horaire complet (contenu décompressé) :
-/// map (repo_id, name) -> événements.
-pub fn aggregate_hour(content: &str) -> HashMap<(u64, String), HourlyEvents> {
-    let mut out: HashMap<(u64, String), HourlyEvents> = HashMap::new();
-    for line in content.lines() {
-        let Some((id, name, kind, counted)) = parse_event_line(line) else { continue };
-        if !counted {
-            continue;
+/// Incrémente l'agrégat d'un repo avec un événement parsé.
+fn bump(map: &mut HashMap<(u64, String), HourlyEvents>, id: u64, name: String, kind: EventKind) {
+    // les événements non comptés ne doivent PAS créer d'entrée (sinon un
+    // repo observé uniquement via CreateEvent ressemblerait à un repo actif)
+    if matches!(kind, EventKind::Ignored | EventKind::Other) {
+        return;
+    }
+    let e = map.entry((id, name)).or_default();
+    match kind {
+        EventKind::Star => e.stars += 1,
+        EventKind::Push { commits } => {
+            e.pushes += 1;
+            e.commits += commits;
         }
-        let e = out.entry((id, name)).or_default();
-        match kind {
-            "star" => e.stars += 1,
-            "push" => e.pushes += 1,
-            "fork" => e.forks += 1,
-            "pr" => e.prs += 1,
-            "issue" => e.issues += 1,
-            "release" => e.releases += 1,
-            _ => {}
+        EventKind::Fork => e.forks += 1,
+        EventKind::PrOpened => e.prs += 1,
+        EventKind::IssueOpened => e.issues += 1,
+        EventKind::Release => e.releases += 1,
+        EventKind::Ignored | EventKind::Other => unreachable!(),
+    }
+}
+
+/// Agrège un ensemble de lignes d'événements.
+pub fn aggregate_events<'a, I: IntoIterator<Item = &'a str>>(lines: I) -> HashMap<(u64, String), HourlyEvents> {
+    let mut out: HashMap<(u64, String), HourlyEvents> = HashMap::new();
+    for line in lines {
+        let Some((id, name, kind)) = parse_event_line(line) else { continue };
+        bump(&mut out, id, name, kind);
+    }
+    out
+}
+
+/// Agrège un fichier horaire (contenu décompressé). Utilitaire de test ;
+/// en production on utilise `aggregate_reader` (streaming).
+pub fn aggregate_hour(content: &str) -> HashMap<(u64, String), HourlyEvents> {
+    aggregate_events(content.lines())
+}
+
+/// Agrège un fichier horaire LU EN STREAMING : le contenu décompressé n'est
+/// jamais matérialisé intégralement, seules les agrégats vivent en mémoire.
+pub fn aggregate_reader(reader: impl BufRead) -> HashMap<(u64, String), HourlyEvents> {
+    let mut lines = reader.lines();
+    let mut out: HashMap<(u64, String), HourlyEvents> = HashMap::new();
+    while let Some(line) = lines.next() {
+        match line {
+            Ok(line) => {
+                if let Some((id, name, kind)) = parse_event_line(&line) {
+                    bump(&mut out, id, name, kind);
+                }
+            }
+            Err(e) => {
+                // ligne UTF-8 illisible (données GH Archive corrompues) :
+                // on saute la ligne en loggant
+                tracing::warn!("ligne illisible ignorée: {e}");
+            }
         }
     }
     out
 }
 
-/// Télécharge et agrège une heure donnée. Renvoie la map agrégée.
-pub async fn fetch_hour(client: &reqwest::Client, year: i32, month: u32, day: u32, hour: u32) -> Result<HashMap<(u64, String), HourlyEvents>> {
+/// Télécharge et agrège une heure donnée, en streaming.
+/// `HourFetch::Unavailable` signale un 404 (heure pas encore archivée).
+pub async fn fetch_hour(
+    client: &reqwest::Client,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+) -> Result<HourFetch> {
     let url = format!("https://data.gharchive.org/{year:04}-{month:02}-{day:02}-{hour:02}.json.gz");
     let resp = client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(HashMap::new()); // heure non archivée (trop récente)
+        return Ok(HourFetch::Unavailable); // heure non archivée (trop récente)
     }
     let resp = resp.error_for_status().with_context(|| format!("GET {url}"))?;
+    // seule la version COMPRESSÉE (10-50 Mo) réside en mémoire ; le
+    // décompressé (souvent >100 Mo) est consommé ligne par ligne
     let bytes = resp.bytes().await?;
-    let mut gz = GzDecoder::new(&bytes[..]);
-    let mut content = String::new();
-    gz.read_to_string(&mut content).context("décompression gzip")?;
-    Ok(aggregate_hour(&content))
+    let gz = GzDecoder::new(&bytes[..]);
+    Ok(HourFetch::Aggregated(aggregate_reader(BufReader::new(gz))))
 }
 
 /// Itère les heures entre deux dates (inclus, ordre chronologique).
@@ -111,37 +210,97 @@ pub fn hours_between(from: chrono::NaiveDate, to: chrono::NaiveDate) -> Vec<(i32
 mod tests {
     use super::*;
 
+    // Fixtures représentatives du format RÉEL GH Archive : `action` vit dans
+    // `payload`, PushEvent porte `size` (nb de commits).
+
+    const WATCH: &str = r#"{"type":"WatchEvent","actor":{"id":1,"login":"a"},"repo":{"id":10270250,"name":"torvalds/linux"},"payload":{"action":"started"}}"#;
+    const PUSH3: &str = r#"{"type":"PushEvent","actor":{"id":2,"login":"b"},"repo":{"id":1,"name":"a/b"},"payload":{"push_id":10,"size":3,"distinct_size":2,"ref":"refs/heads/main","commits":[{"sha":"x"},{"sha":"y"},{"sha":"z"}]}}"#;
+    const PUSH_NO_SIZE: &str = r#"{"type":"PushEvent","actor":{"id":2,"login":"b"},"repo":{"id":1,"name":"a/b"},"payload":{"push_id":11,"ref":"refs/heads/main","commits":[{"sha":"x"}]}}"#;
+    const PR_OPENED: &str = r#"{"type":"PullRequestEvent","actor":{"id":3,"login":"c"},"repo":{"id":1,"name":"a/b"},"payload":{"action":"opened","number":7,"pull_request":{"merged":false}}}"#;
+    const PR_CLOSED_MERGED: &str = r#"{"type":"PullRequestEvent","actor":{"id":3,"login":"c"},"repo":{"id":1,"name":"a/b"},"payload":{"action":"closed","number":7,"pull_request":{"merged":true}}}"#;
+    const ISSUE_OPENED: &str = r#"{"type":"IssuesEvent","actor":{"id":4,"login":"d"},"repo":{"id":1,"name":"a/b"},"payload":{"action":"opened","number":8}}"#;
+    const ISSUE_CLOSED: &str = r#"{"type":"IssuesEvent","actor":{"id":4,"login":"d"},"repo":{"id":1,"name":"a/b"},"payload":{"action":"closed","number":8}}"#;
+    const RELEASE: &str = r#"{"type":"ReleaseEvent","actor":{"id":5,"login":"e"},"repo":{"id":1,"name":"a/b"},"payload":{"action":"published","release":{"tag_name":"v1.0"}}}"#;
+    const FORK: &str = r#"{"type":"ForkEvent","actor":{"id":6,"login":"f"},"repo":{"id":1,"name":"a/b"},"payload":{"forkee":{"id":99}}}"#;
+    const CREATE_EVENT: &str = r#"{"type":"CreateEvent","actor":{"id":7,"login":"g"},"repo":{"id":2,"name":"c/d"},"payload":{"ref":"main","ref_type":"branch"}}"#;
+
     #[test]
-    fn parse_watch_event() {
-        let line = r#"{"type":"WatchEvent","repo":{"id":10270250,"name":"torvalds/linux"},"actor":{"login":"x"}}"#;
-        let (id, name, kind, counted) = parse_event_line(line).unwrap();
-        assert_eq!(id, 10270250);
-        assert_eq!(name, "torvalds/linux");
-        assert_eq!(kind, "star");
-        assert!(counted);
+    fn watch_est_une_star() {
+        let (id, name, kind) = parse_event_line(WATCH).unwrap();
+        assert_eq!((id, name.as_str()), (10270250, "torvalds/linux"));
+        assert_eq!(kind, EventKind::Star);
     }
 
     #[test]
-    fn parse_pr_closed_not_counted() {
-        let line = r#"{"type":"PullRequestEvent","action":"closed","repo":{"id":1,"name":"a/b"}}"#;
-        let (_, _, kind, counted) = parse_event_line(line).unwrap();
-        assert_eq!(kind, "pr");
-        assert!(!counted);
-    }
-
-    #[test]
-    fn aggregate_counts() {
-        let content = concat!(
-            r#"{"type":"WatchEvent","repo":{"id":1,"name":"a/b"}}"#, "\n",
-            r#"{"type":"WatchEvent","repo":{"id":1,"name":"a/b"}}"#, "\n",
-            r#"{"type":"PushEvent","repo":{"id":1,"name":"a/b"}}"#, "\n",
-            r#"{"type":"CreateEvent","repo":{"id":2,"name":"c/d"}}"#, "\n",
+    fn push_compte_les_vrais_commits() {
+        let (_, _, kind) = parse_event_line(PUSH3).unwrap();
+        assert_eq!(kind, EventKind::Push { commits: 3 }, "payload.size = 3 commits");
+        let (_, _, kind) = parse_event_line(PUSH_NO_SIZE).unwrap();
+        assert_eq!(
+            kind,
+            EventKind::Push { commits: 1 },
+            "sans size : fallback sur len(commits), sinon 1"
         );
-        let agg = aggregate_hour(content);
+    }
+
+    #[test]
+    fn pr_issue_ne_comptent_que_les_ouvertes() {
+        assert_eq!(parse_event_line(PR_OPENED).unwrap().2, EventKind::PrOpened);
+        assert_eq!(
+            parse_event_line(PR_CLOSED_MERGED).unwrap().2,
+            EventKind::Ignored,
+            "PR fermée/merged : pas une nouvelle PR"
+        );
+        assert_eq!(parse_event_line(ISSUE_OPENED).unwrap().2, EventKind::IssueOpened);
+        assert_eq!(parse_event_line(ISSUE_CLOSED).unwrap().2, EventKind::Ignored);
+    }
+
+    #[test]
+    fn action_root_nest_pas_payload_action() {
+        // Régression du bug initial : la racine n'a PAS d'action exploitable.
+        // Événement réel : action dans payload. Avant le correctif, prs/issues
+        // valaient TOUJOURS 0.
+        let agg = aggregate_events([PR_OPENED, ISSUE_OPENED]);
         let e = &agg[&(1, "a/b".to_string())];
-        assert_eq!(e.stars, 2);
-        assert_eq!(e.pushes, 1);
-        assert!(!agg.contains_key(&(2, "c/d".to_string())));
+        assert_eq!(e.prs, 1, "PR opened doit être comptée via payload.action");
+        assert_eq!(e.issues, 1, "Issue opened doit être comptée via payload.action");
+    }
+
+    #[test]
+    fn agregat_complet_d_une_heure() {
+        let content = [
+            WATCH, PUSH3, PUSH_NO_SIZE, PR_OPENED, ISSUE_OPENED, RELEASE, FORK, CREATE_EVENT,
+            PR_CLOSED_MERGED, ISSUE_CLOSED,
+        ];
+        let agg = aggregate_events(content);
+        let e = &agg[&(1, "a/b".to_string())];
+        assert_eq!(e.stars, 0, "le star est sur torvalds/linux");
+        assert_eq!(e.pushes, 2, "deux PushEvent");
+        assert_eq!(e.commits, 4, "3 + 1 commits réels");
+        assert_eq!(e.forks, 1);
+        assert_eq!(e.prs, 1, "seule la PR opened compte");
+        assert_eq!(e.issues, 1, "seule l'issue opened compte");
+        assert_eq!(e.releases, 1);
+        assert_eq!(e.total(), 6, "6 événements comptés");
+        let linux = &agg[&(10270250, "torvalds/linux".to_string())];
+        assert_eq!(linux.stars, 1);
+        assert!(!agg.contains_key(&(2, "c/d".to_string())), "CreateEvent hors périmètre");
+    }
+
+    #[test]
+    fn streaming_equivalent_a_l_agregat_memoire() {
+        // aggregate_reader (streaming) == aggregate_hour (mémoire)
+        let content = [WATCH, PUSH3, PR_OPENED, ISSUE_OPENED, RELEASE, FORK].join("\n");
+        let a = aggregate_hour(&content);
+        let b = aggregate_reader(std::io::Cursor::new(content.as_bytes()));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn lignes_corrompues_sont_sautees() {
+        let content = format!("{PUSH3}\n{{刑罚corrompu\n{WATCH}");
+        let agg = aggregate_hour(&content);
+        assert_eq!(agg.len(), 2, "les 2 lignes valides survivent");
     }
 
     #[test]
