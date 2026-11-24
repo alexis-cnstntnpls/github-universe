@@ -150,6 +150,14 @@ fn black_hole(cam: vec3<f32>, out_ray: ptr<function, vec3<f32>>) -> vec4<f32> {
     let dir = *out_ray;
     let to_c = -cam;                              // caméra → centre
     let t_close = dot(to_c, dir);
+    // CORRECTIF CRITIQUE : sans ce test, les rayons DERRIÈRE la caméra
+    // (t_close < 0) projetaient p_close sur le rayon inverse — près du
+    // centre → un FANTÔME d'ombre/anneau apparaissait à l'opposé du ciel
+    // et « le trou noir se déplaçait ». Le trou noir n'affecte QUE les
+    // rayons qui le regardent depuis la caméra.
+    if (t_close <= 0.0) {
+        return vec4<f32>(vec3<f32>(0.0), 1.0);   // aucun effet, aucune ombre
+    }
     let p_close = cam + dir * t_close;             // point du rayon le plus proche
     let b = length(p_close);                       // paramètre d'impact
     let d = b / BH_RS;                             // en unités de Rs
@@ -243,13 +251,14 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     col *= bh.w;
     col += bh.rgb;
 
-    // vignettage doux
-    let vig = 1.0 - 0.22 * pow(length(uv - 0.5) * 1.5, 2.0);
-    col *= vig;
+    // NB : PAS d'exposition ici — le composite de post.wgsl applique
+    // l'exposition UNE SEULE FOIS sur toute la scène HDR (l'ancienne
+    // double exposition éclairait le fond deux fois).
+    // PAS de vignettage ici non plus : le composite en applique un seul.
 
     // dither SPATIAL fixe (anti-banding, ne bouge jamais)
     let dith = gu_hash13(vec3<f32>(frag.xy, 7.77)) - 0.5;
     col += vec3<f32>(dith) * (0.6 / 255.0);
 
-    return vec4<f32>(col * G.exposure, 1.0);
+    return vec4<f32>(col, 1.0);
 }
