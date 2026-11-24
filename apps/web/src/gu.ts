@@ -93,19 +93,34 @@ export class GuBridge {
     if (this.inflight.has(key) || !this.app) return;
     this.inflight.add(key);
     try {
-      const r = await fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(key.split(':')[1])}`);
+      const codeStr = key.split(':')[1];
+      const r = await fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(codeStr)}`);
       if (r.ok && r.status === 200) {
         const buf = await r.arrayBuffer();
         if (buf.byteLength > 0) {
           this.app.ingestRegion(new Uint8Array(buf));
+          return; // succès : pending nettoyé par l'ingestion
         }
+        // 200 vide : région sans données — terminal
+        this.app.onRegionResult(depth, codeStr, false, true);
+      } else if (r.status === 404 || r.status === 204) {
+        // région inexistante : état terminal, plus jamais demandée
+        this.app.onRegionResult(depth, codeStr, false, true);
+      } else {
+        // 5xx / rate limit : retry avec backoff côté moteur
+        this.app.onRegionResult(depth, codeStr, false, false);
       }
-      // 404/204 : région vide ou non indexée — on ignore silencieusement.
     } catch {
-      // backend indisponible (mode démo) : ignorer.
+      // réseau tombé : signale l'échec pour un retry avec backoff
+      this.app.onRegionResult(depth, code, false, false);
     } finally {
       this.inflight.delete(key);
     }
+  }
+
+  /** Signale le résultat d'une requête de région au moteur (échec → retry backoff, vide → terminal). */
+  onRegionResult(depth: number, code: number | string, ok: boolean, empty: boolean): void {
+    this.app?.onRegionResult(depth, code, ok, empty);
   }
 
   start(): void {

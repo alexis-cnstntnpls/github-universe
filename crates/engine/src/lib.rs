@@ -612,7 +612,6 @@ impl Engine {
             meteor_lanes: meteor_lanes(),
             system: None,
             system_want: None,
-            system_search: None,
             system_retry: 0.0,
             last_frame: Instant::now(),
             frame_ms_ema: 16.7,
@@ -679,6 +678,18 @@ impl Engine {
             t.slot = Some(slot);
         }
         Ok(n)
+    }
+
+    /// Résultat d'une requête de tuile (succès=ingest_region, échec=retry,
+    /// vide=terminal). Branché sur la machine d'état du streaming.
+    pub fn on_region_result(&mut self, depth: u8, code: u64, ok: bool, empty: bool) {
+        self.universe.on_region_result(depth, code, ok, empty);
+    }
+
+    /// Nouvelle version du layout : les états terminaux (vides confirmés)
+    /// redeviennent demandables.
+    pub fn reset_streaming(&mut self) {
+        self.universe.reset_streaming();
     }
 
     /// Charge les données synthétiques de test du moteur (clairement identifiées).
@@ -1065,6 +1076,8 @@ impl Engine {
         let (_, scene_h) = self.scene_size();
         let mut lod = self.config.lod.clone();
         lod.max_instances = lod.max_instances.min(self.quality.tier.max_instances());
+        // horloge du streaming : timeout des requêtes en vol, backoff, mort
+        self.universe.tick_streaming(dt);
         self.universe.traverse(cam, &frustum, fov, scene_h as f32, &lod)
     }
 
@@ -1168,7 +1181,7 @@ impl Engine {
         self.finish_stats(dt, t0, &draws, requests.len())
     }
 
-    fn finish_stats(&mut self, dt: f32, t0: Instant, draws: &DrawList, n_requests: usize) -> Stats {
+    fn finish_stats(&mut self, dt: f32, t0: Instant, _draws: &DrawList, _n_requests: usize) -> Stats {
         let elapsed = t0.elapsed().as_secs_f32();
         let frame_ms = elapsed * 1000.0;
         self.frame_ms_ema += (frame_ms - self.frame_ms_ema) * 0.05;
@@ -1210,7 +1223,8 @@ impl Engine {
             star_instances: ds.star_instances,
             agg_instances: ds.agg_instances,
             tiles_loaded: self.universe.tiles.len(),
-            tiles_requested: self.universe.requested.len() + n_requests,
+            // requêtes en cours : en vol, en backoff ou mortes (machine d'état)
+            tiles_requested: self.universe.pending.len(),
             quality: self.quality.tier as u8,
             render_scale: self.renderer.config.render_scale,
             mode: format!("{:?}", self.camera.mode).to_lowercase(),
@@ -1394,7 +1408,7 @@ impl Engine {
             star_instances: ds.star_instances,
             agg_instances: ds.agg_instances,
             tiles_loaded: self.universe.tiles.len(),
-            tiles_requested: self.universe.requested.len(),
+            tiles_requested: self.universe.pending.len(),
             quality: self.quality.tier as u8,
             render_scale: self.renderer.config.render_scale,
             mode: format!("{:?}", self.camera.mode).to_lowercase(),
