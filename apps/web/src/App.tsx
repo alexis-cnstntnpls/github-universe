@@ -313,7 +313,7 @@ export default function App() {
           onDeviceLost: (m: string) => console.error('device lost', m),
           onReady: () => {},
         };
-        app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: W, height: H, bloom: true, debug_offscreen: true }));
+        app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: W, height: H, bloom: !location.search.includes('nobloom=1'), debug_offscreen: true }));
         gu.app = app;
         const [metaR, galR] = await Promise.all([fetch('/api/meta'), fetch('/api/galaxies')]);
         const meta = await metaR.json();
@@ -404,7 +404,7 @@ export default function App() {
           onDeviceLost: (m: string) => console.error('device lost', m),
           onReady: () => {},
         };
-        app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: W, height: H, bloom: true, debug_offscreen: true }));
+        app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: W, height: H, bloom: !location.search.includes('nobloom=1'), debug_offscreen: true }));
         gu.app = app;
         const [metaR, galR] = await Promise.all([fetch('/api/meta'), fetch('/api/galaxies')]);
         const meta = await metaR.json();
@@ -452,12 +452,12 @@ export default function App() {
           await runFrames(30);
         };
 
+        const fast = location.search.includes('fast=1');
         // 1. vue atlas initiale (ce que voit l'utilisateur au chargement)
         await runFrames(60);
         await snap('01-atlas-initial');
-        // DIAGNOSTIC PAR COUCHE de l'objet brillant du centre écran :
-        // 3 = fond seul, 5 = étoiles seules, 6 = agrégats seuls, 12 = halos seuls
-        app.setDebugStage(3);
+        if (!fast) {
+        app.setDebugStage(1); // stage 1 = fond (bg) seul
         await snap('dbg-01-bg', true);
         app.setDebugStage(5);
         await snap('dbg-01-stars', true);
@@ -466,26 +466,27 @@ export default function App() {
         app.setDebugStage(12);
         await snap('dbg-01-halo', true);
         app.setDebugStage(0);
+        }
         // 2. zoom sur la galaxie la plus peuplée
         const g0 = [...galaxies].sort((a: any, b: any) => b.count - a.count)[0];
         app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius * 0.8);
         await waitTravel();
         await snap('02-galaxy');
-        // 3. plus près
+        if (!fast) {
         app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius * 0.15);
         await waitTravel();
         await snap('03-cluster');
-        // 4. au niveau des étoiles
         app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], 15000);
         await waitTravel();
         await snap('04-stars');
         app.setDebugStage(3);
         await snap('dbg-04-bg', true);
         app.setDebugStage(0);
+        }
         // 5. très proche d'une étoile connue (react)
         const sr = await fetch('/api/search?q=react&limit=1').then((r) => r.json());
         const hit = sr.hits?.[0];
-        if (hit) {
+        if (hit && !fast) {
           app.flyToPos(hit.pos[0], hit.pos[1], hit.pos[2], 4000);
           await waitTravel();
           await snap('05-react-close');
@@ -510,10 +511,11 @@ export default function App() {
         app.flyToGalaxy(g0.id, g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius);
         await waitTravel(1800);
         await snap('08-galaxy-isolated');
-        // 9. retour à la vue globale : l'univers complet revient (focus cleared)
+        if (!fast) {
         app.flyToPos(0, 0, 0, 1.6e6);
         await waitTravel(1800);
         await snap('09-back-to-universe');
+        }
         await post({ step: 'shots-done' });
         document.title = 'SHOTS DONE';
       } catch (e) {
@@ -682,6 +684,26 @@ export default function App() {
           };
           canvas.style.width = '';
           await sleep(400);
+
+          // 6. NOUVELLE UI : topbar premium, Ctrl+K focus la palette,
+          //    clic sur un label 3D = navigation réelle.
+          interact.uiTopbar = {
+            hasTopbar: !!document.querySelector('.topbar'),
+            hasBreadcrumb: !!document.querySelector('.breadcrumb'),
+            hasSearch: !!document.querySelector('.searchwrap input'),
+            actions: [...document.querySelectorAll('.topbar-actions .chip')].map((b) => (b.textContent ?? '').trim().slice(0, 14)),
+          };
+          window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyK', key: 'k', ctrlKey: true, bubbles: true }));
+          await sleep(300);
+          interact.ctrlKFocus = document.activeElement === document.querySelector('.searchwrap input');
+          const labelBtn = document.querySelector('.labels .label.clickable') as HTMLElement | null;
+          if (labelBtn) {
+            const kind = labelBtn.classList.contains('galaxy-label') ? 1 : 0;
+            labelBtn.click();
+            await sleep(900);
+            const navL = gu.navigation();
+            interact.labelClick = { kind, selKind: navL?.sel_kind ?? -1, focusId: navL?.focus_id ?? null };
+          }
         }
 
         await new Promise((r) => setTimeout(r, 6000)); // laisse la RAF tourner + streamer

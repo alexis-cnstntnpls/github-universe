@@ -100,7 +100,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
             return out;
         }
     }
-    let size_px = clamp(size_world * G.proj_scale / w, 1.0, 800.0);
+    let size_px = clamp(size_world * G.proj_scale / w, 1.0, 520.0);
     // En vue isolée, les gros nœuds agrégés s'estompent : les vraies étoiles
     // remplacent le halo diffus (évite le « voile gris » derrière la galaxie).
     if (G.focus.w > 0.5 && size_px > 140.0) {

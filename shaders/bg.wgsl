@@ -179,7 +179,7 @@ fn black_hole(cam: vec3<f32>, out_ray: ptr<function, vec3<f32>>) -> BHOut {
     // En vue atlas (~6.2) le trou noir garde toute sa splendeur ; dès qu'on
     // zoome (view_scale < ~5.5), son disque/lentille lointain ne doit plus
     // traverser l'écran (il passe à ~4% de luminosité, le bloom sature sinon).
-    let bh_dim = 1.0 - smoothstep(4.4, 5.6, G.view_scale);
+    let bh_dim = 1.0 - smoothstep(5.75, 6.05, G.view_scale);
     let bh_keep = mix(1.0, 0.04, bh_dim);
 
     let p_close = cam + dir * t_close;
@@ -295,10 +295,10 @@ fn fs(@builtin(position) frag: vec4<f32>) -> FragOut {
     let focus_on = G.focus.w > 0.5;
     let focus_dim = select(1.0, 0.045, focus_on);
 
-    var col = vec3<f32>(0.00018, 0.00022, 0.00034);
+    var col = vec3<f32>(0.00010, 0.00012, 0.00020);
     let mw_warm = vec3<f32>(0.022, 0.017, 0.028);
     let mw_cool = vec3<f32>(0.010, 0.018, 0.036);
-    col += mix(mw_cool, mw_warm, w.y) * band * dust_lane * 0.20 * focus_dim;
+    col += mix(mw_cool, mw_warm, w.y) * band * dust_lane * 0.11 * focus_dim;
 
     // Étoiles de fond : 3 échelles nettes
     let q = G.density;

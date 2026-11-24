@@ -82,10 +82,12 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     } else if (rpx < 28.0) {
         opacity = smoothstep(8.0, 28.0, rpx);
     } else if (rpx > 240.0) {
-        let f = smoothstep(240.0, 680.0, rpx);
-        opacity = mix(1.0, 0.48, f); // plancher relevé : la structure galactique reste lisible jusqu'aux étoiles réelles
-        if (rpx > 1800.0) {
-            opacity *= 1.0 - smoothstep(1800.0, 3600.0, rpx);
+        // l'impostor s'atténue avec la taille écran : les galaxies de taille
+        // moyenne ne doivent pas voiler le fond (somme de 20 disques diffus)
+        let f = smoothstep(120.0, 520.0, rpx);
+        opacity = mix(1.0, 0.10, f);
+        if (rpx > 900.0) {
+            opacity *= 1.0 - smoothstep(900.0, 2200.0, rpx);
         }
     }
 
@@ -151,6 +153,9 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let denom = dot(n, rd);
     let edge_fade = smoothstep(0.01, 0.14, abs(denom));
     if (edge_fade <= 0.001) { discard; }
+    // Vue par la tranche : le disque devient une barre lumineuse — on
+    // l'atténue fortement (l-edge-on discret, pas une traînée qui barre l'écran).
+    let edge_soft = clamp(abs(denom) * 2.2, 0.05, 1.0);
 
     let t = dot(n, in.rel_center) / denom;
     if (t <= 0.0) { discard; }
@@ -174,7 +179,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let pitch = max(in.extra.y, 0.02);
 
     let radial = exp(-r * 2.1) * r_cut;
-    var d = exp(-r * r / 0.014) * 1.8;
+    var d = exp(-r * r / 0.014) * 1.4;
 
     let neb_p = vec3<f32>(p.xz * 3.8, f32(ii) * 1.37);
     let fbm1 = gu_fbm(neb_p, 3u);
@@ -186,7 +191,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let knots = pow(smoothstep(0.45, 0.85, fbm2), 1.6);
         let dust_lane = 0.65 + 0.35 * fbm1;
         d += a * radial * (0.45 + 0.85 * dust_lane + 0.7 * knots) * 2.1;
-        d += radial * 0.12 * fbm1; // disque diffus
+        d += radial * 0.06 * fbm1; // disque diffus
     } else if (shape < 1.5) {
         let prof = pow(max(1.0 - r, 0.0), 1.7) * r_cut;
         d += prof * (0.55 + 0.55 * fbm1) * 1.1;
@@ -205,7 +210,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let core = exp(-r * r / 0.025);
     let outer_tint = mix(in.color, vec3<f32>(0.55, 0.75, 1.0), 0.20 * fbm2);
     let col = mix(outer_tint, vec3<f32>(1.0, 0.93, 0.80), core * 0.68);
-    let lum = (0.15 + 0.18 * act + 0.10 * core) * edge_fade; // contraste renforcé à grande distance
+    let lum = (0.15 + 0.18 * act + 0.10 * core) * edge_fade * edge_soft;
 
     return vec4<f32>(col * d * lum * in.params.y, 0.0);
 }

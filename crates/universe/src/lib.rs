@@ -66,6 +66,18 @@ const TECH_STOP: &[&str] = &[
     "engine", "platform", "solution", "general", "purpose",
 ];
 
+/// Tokens de langages / plateformes / protocoles : JAMAIS utilisés comme
+/// label de galaxie (un langage ne définit pas un écosystème à lui seul —
+/// « deux repos en Python » ne forment pas une communauté « python »).
+const LABEL_LANG_STOP: &[&str] = &[
+    "python", "javascript", "typescript", "java", "go", "rust", "php", "ruby", "swift", "kotlin",
+    "dart", "scala", "perl", "haskell", "elixir", "erlang", "clojure", "julia", "lua", "r", "c",
+    "cpp", "csharp", "fsharp", "objectivec", "html", "css", "scss", "less", "shell", "bash",
+    "zsh", "powershell", "batch", "sql", "plsql", "wasm", "webassembly",
+    "windows", "macos", "linux", "ubuntu", "debian", "android", "ios", "web", "browser",
+    "cli", "api", "rest", "http", "https", "node", "nodejs", "deno", "bun", "npm", "pip", "gem",
+];
+
 /// Normalisation AVANT le split alphanumérique : les noms techniques à
 /// caractères spéciaux seraient autrement pulvérisés (« C++ » → «c »).
 const NORMALIZE_TECH: &[(&str, &str)] = &[
@@ -723,23 +735,42 @@ pub fn layout_graph(
             .unwrap_or([0x8a, 0x8f, 0x98]);
         // keywords = tokens les plus fréquents des membres (hors stop)
         let keywords = top_keywords(repos, members, 6);
-        // étiquette : DOMAINE technologique (taxonomie) + sous-thème
-        // discriminant, ou le mot-clé découvert si l'affiliation est faible —
-        // les communautés émergentes gardent leur identité propre.
-        let kw_label = capitalized(&keywords.first().cloned().unwrap_or_else(|| format!("communauté {cid}")));
-        let label = match domain_of(repos, members) {
+        // étiquette : DOMAINE technologique (taxonomie) + SOUS-DOMAINE
+        // sémantique quand il couvre assez de membres (« Intelligence
+        // artificielle — LLM & grands modèles de langage »), sinon mot-clé
+        // discriminant NON-langage, sinon domaine seul. Hors domaine : le
+        // mot-clé découvert, en excluant les langages/plateformes (un langage
+        // ne définit pas un écosystème).
+        let toks: Vec<std::collections::HashSet<String>> = members
+            .iter()
+            .map(|&i| tokenize(&repos[i].text).into_iter().collect())
+            .collect();
+        let kw_label = capitalized(
+            &keywords
+                .iter()
+                .find(|k| !LABEL_LANG_STOP.contains(&k.as_str()))
+                .cloned()
+                .unwrap_or_else(|| format!("communauté {cid}")),
+        );
+        let label = match domain_of_toks(&toks, members.len()) {
             Some((domain, _, _)) => {
-                // sous-thème : premier mot-clé NON-signature du domaine
-                // (« Intelligence artificielle — claude » et non « — ai »)
                 let sigs: &[&str] = DOMAINS
                     .iter()
                     .find(|(n, _)| *n == domain)
                     .map(|(_, s)| *s)
                     .unwrap_or(&[]);
-                let sub = keywords
-                    .iter()
-                    .find(|k| !sigs.contains(&k.as_str()))
-                    .cloned()
+                // 1) sous-domaine sémantique prioritaire
+                // 2) sinon premier mot-clé non-signature, non-langage
+                let sub = sub_domain_of(domain, &toks, members.len())
+                    .map(|s| s.to_string())
+                    .or_else(|| {
+                        keywords
+                            .iter()
+                            .find(|k| {
+                                !sigs.contains(&k.as_str()) && !LABEL_LANG_STOP.contains(&k.as_str())
+                            })
+                            .cloned()
+                    })
                     .unwrap_or_default();
                 if sub.is_empty() {
                     domain.to_string()
@@ -1069,6 +1100,121 @@ const DOMAINS: &[(&str, &[&str])] = &[
     ]),
 ];
 
+/// Sous-domaines par domaine : (nom lisible, signatures). Le premier
+/// sous-thème couvrant >= 25 % des membres d'une galaxie gagne
+/// (départage : ratio de couverture, puis nombre de hits, puis ordre).
+/// Base sémantique extensible — pas une liste figée.
+const SUB_DOMAINS: &[(&str, &[(&str, &[&str])])] = &[
+    ("Intelligence artificielle", &[
+        ("LLM & grands modèles de langage", &["llm", "gpt", "llama", "mistral", "gemini", "ollama", "transformers", "tokenizer", "finetuning", "prompt", "prompts", "chatbot", "openai", "anthropic"]),
+        ("Agents IA autonomes", &["agent", "agents", "autonomous", "autogpt", "crewai", "langchain", "langgraph", "tool", "tools", "function-calling", "multi-agent", "mcp"]),
+        ("Vision par ordinateur", &["vision", "yolo", "detection", "segmentation", "ocr", "opencv", "image", "images", "pose", "classification", "resnet", "detr"]),
+        ("Génération d'images & vidéo", &["diffusion", "stable-diffusion", "sdxl", "midjourney", "dalle", "img2img", "text2img", "gan", "comfyui", "aigc", "video-generation"]),
+        ("NLP & traitement du texte", &["nlp", "sentiment", "translation", "summarization", "ner", "bert", "text", "language", "spacy", "tokenization"]),
+        ("RAG & recherche sémantique", &["rag", "retrieval", "embedding", "embeddings", "vectordb", "vector", "semantic", "rerank", "pinecone", "weaviate", "qdrant", "chroma"]),
+        ("Speech & audio", &["speech", "whisper", "tts", "stt", "audio", "voice", "asr", "transcription", "speaker", "vad"]),
+        ("Frameworks ML & entraînement", &["pytorch", "tensorflow", "keras", "jax", "sklearn", "scikit", "xgboost", "lightgbm", "huggingface", "training", "train", "finetune"]),
+        ("Inférence & déploiement de modèles", &["onnx", "tensorrt", "inference", "serving", "triton", "vllm", "llamacpp", "quantization", "gguf", "deployment", "fastapi"]),
+        ("Datasets & évaluation", &["dataset", "datasets", "benchmark", "evaluation", "evals", "leaderboard", "huggingface"]),
+    ]),
+    ("Développement web", &[
+        ("React & Next.js", &["react", "reactjs", "react-native", "hooks", "jsx", "nextjs", "remix", "redux", "zustand"]),
+        ("Vue & Nuxt", &["vue", "vuejs", "nuxt", "nuxtjs", "pinia", "vuetify"]),
+        ("Angular & Svelte", &["angular", "svelte", "sveltekit", "rxjs"]),
+        ("CSS, Tailwind & design systems", &["tailwind", "css", "bootstrap", "sass", "scss", "postcss", "design-system", "storybook", "ui", "components"]),
+        ("Build, bundlers & tooling", &["vite", "webpack", "rollup", "esbuild", "swc", "babel", "turbopack", "parcel", "npm", "yarn", "pnpm"]),
+        ("WebGL, 3D & shaders", &["webgl", "threejs", "babylonjs", "shader", "shaders", "canvas", "3d", "glsl", "dx11", "vulkan"]),
+        ("WebAssembly", &["wasm", "webassembly", "wasi", "emscripten"]),
+        ("PWA & APIs web", &["pwa", "service-worker", "serviceworker", "offline", "manifest", "web-api", "webapi", "fetch", "websocket", "websockets"]),
+    ]),
+    ("Backend & API", &[
+        ("REST & HTTP", &["rest", "restful", "http", "endpoint", "endpoints", "openapi", "swagger", "fastapi", "flask", "expressjs", "django"]),
+        ("GraphQL", &["graphql", "gql", "apollo", "relay", "resolvers", "schema"]),
+        ("gRPC & protobuf", &["grpc", "protobuf", "proto", "rpc"]),
+        ("Microservices & messaging", &["microservices", "message", "messages", "queue", "queues", "kafka", "rabbitmq", "redis", "event-driven", "eventbus", "webhooks"]),
+        ("Auth & identité", &["auth", "authentication", "oauth", "jwt", "oidc", "saml", "sso", "identity", "login", "password"]),
+        ("Bases de données & ORM", &["orm", "prisma", "typeorm", "sequelize", "sqlalchemy", "migration", "migrations", "sql", "query", "schema"]),
+    ]),
+    ("Systèmes & langages", &[
+        ("Compilateurs & langages", &["compiler", "compilers", "lexer", "parser", "ast", "llvm", "interpreter", "vm", "bytecode", "jit", "wasm"]),
+        ("Rust & performance système", &["rust", "cargo", "async", "tokio", "memory", "unsafe", "allocator", "performance", "benchmark", "profiling"]),
+        ("C, C++ & embarqué bas niveau", &["cpp", "c", "kernel", "driver", "drivers", "embedded", "firmware", "asm", "assembly", "baremetal", "syscall"]),
+        (".NET & C#", &["csharp", "dotnet", "aspnet", "blazor", "wpf", "winforms", "nuget"]),
+        ("Systèmes d'exploitation", &["kernel", "linux", "os", "scheduler", "syscall", "filesystem", "bootloader", "driver"]),
+        ("Runtime & garbage collection", &["runtime", "gc", "garbage", "allocator", "memory", "profiler", "jvm", "vm"]),
+        ("Réseau système & protocoles", &["tcp", "udp", "socket", "sockets", "protocol", "protocols", "packet", "pcap", "networking"]),
+    ]),
+    ("Cybersécurité", &[
+        ("Pentest & CTF", &["pentest", "ctf", "hacking", "hacker", "exploit", "exploits", "payload", "shellcode", "redteam", "red-team", "writeup"]),
+        ("Malware & analyse", &["malware", "ransomware", "trojan", "keylogger", "botnet", "reverse", "reversing", "ida", "ghidra", "disassembler", "forensics"]),
+        ("Vulnérabilités & CVE", &["cve", "vulnerability", "vulnerabilities", "cwe", "patch", "0day", "zero-day", "advisory"]),
+        ("Cryptographie & identité", &["crypto", "cryptography", "encryption", "decryption", "aes", "rsa", "tls", "ssl", "certificate", "hash", "hashing", "blockchain"]),
+        ("Sécurité réseau & web", &["firewall", "ids", "ips", "waf", "proxy", "vpn", "siem", "soc", "phishing", "osint", "owasp", "xss", "csrf", "sqli"]),
+        ("Bug bounty & défense", &["bounty", "hardening", "sandbox", "honeypot", "audit", "scanning", "nmap", "metasploit", "burpsuite"]),
+    ]),
+    ("DevOps & infrastructure", &[
+        ("Conteneurs & orchestration", &["docker", "dockerfile", "container", "containers", "kubernetes", "k8s", "helm", "compose", "podman", "containerd"]),
+        ("Infrastructure as code", &["terraform", "ansible", "puppet", "chef", "iac", "cloudformation", "pulumi", "vagrant"]),
+        ("CI/CD & déploiement", &["ci", "cd", "cicd", "pipeline", "pipelines", "github-actions", "gitlab-ci", "jenkins", "argocd", "argo", "flux", "deployment", "deploy", "rollout", "canary"]),
+        ("Cloud & hébergement", &["aws", "azure", "gcp", "cloud", "serverless", "lambda", "ec2", "s3", "heroku", "vercel", "netlify", "nginx", "apache", "caddy", "traefik"]),
+        ("Observabilité & monitoring", &["monitoring", "observability", "prometheus", "grafana", "metrics", "logging", "logs", "tracing", "jaeger", "datadog", "splunk", "elk", "alerting", "slo", "sla"]),
+        ("GitOps & plateformes", &["gitops", "argocd", "flux", "internal-developer-platform", "backstage", "platform-engineering"]),
+    ]),
+    ("Bases de données", &[
+        ("SQL relationnel", &["sql", "postgres", "postgresql", "mysql", "mariadb", "sqlite", "cockroachdb", "mssql", "oracle", "plsql"]),
+        ("NoSQL & documents", &["nosql", "mongodb", "mongo", "couchdb", "dynamodb", "document", "documents", "firestore"]),
+        ("Clé-valeur & cache", &["redis", "memcached", "valkey", "cache", "caching", "kv", "key-value"]),
+        ("Recherche & vectoriel", &["elasticsearch", "opensearch", "solr", "lucene", "meilisearch", "typesense", "algolia", "vector", "vectordb", "pgvector", "milvus", "weaviate", "qdrant"]),
+        ("OLAP & data warehouse", &["olap", "clickhouse", "duckdb", "snowflake", "bigquery", "redshift", "databricks", "spark", "hadoop", "warehouse", "analytics", "etl", "dbt"]),
+        ("Streaming & séries temporelles", &["timeseries", "timeseries", "influxdb", "kafka", "pulsar", "streaming", "prometheus", "tsdb"]),
+        ("Graphe & ORM", &["graph", "neo4j", "arangodb", "janusgraph", "dgraph", "orm", "prisma", "sqlalchemy", "typeorm", "sequelize", "mongoose"]),
+    ]),
+    ("Développement de jeux", &[
+        ("Moteurs de jeu", &["unity", "unreal", "godot", "bevy", "raylib", "love2d", "phaser", "cocos2d", "cryengine", "defold"]),
+        ("Gameplay & mécaniques", &["gameplay", "rpg", "roguelike", "metroidvania", "platformer", "shooter", "fighting", "puzzle", "ai", "npc", "quests", "inventory", "crafting"]),
+        ("Graphismes & shaders", &["shaders", "shader", "glsl", "hlsl", "sprite", "sprites", "voxel", "voxels", "opengl", "vulkan", "directx", "rendering", "renderer", "lighting", "post-processing"]),
+        ("Physique & animation", &["physics", "box2d", "bullet", "rapier", "animation", "animations", "skeletal", "rigging", "ik"]),
+        ("Audio & musique", &["audio", "music", "sound", "sfx", "fmod", "wwise", "midi"]),
+        ("Multijoueur & réseau", &["multiplayer", "netcode", "networking", "sockets", "lan", "dedicated-server", "p2p", "matchmaking"]),
+        ("Outils & level design", &["level", "editor", "tilemap", "tileset", "map-editor", "modding", "mods", "assets", "sprites"]),
+    ]),
+    ("Mobile", &[
+        ("Android & Kotlin", &["android", "kotlin", "jetpack", "compose", "gradle", "apk", "aab", "room", "coroutines"]),
+        ("iOS & Swift", &["ios", "swift", "swiftui", "uikit", "xcode", "appstore", "storekit", "combine", "core-data", "widgetkit"]),
+        ("Cross-platform", &["flutter", "dart", "react-native", "expo", "ionic", "capacitor", "cordova", "xamarin", "qt"]),
+        ("UI mobile & composants", &["material", "material-design", "cupertino", "widgets", "components", "navigation", "animations"]),
+    ]),
+    ("Robotique & IoT", &[
+        ("Cartes & microcontrôleurs", &["arduino", "esp32", "esp8266", "raspberrypi", "raspberry", "stm32", "pico", "fpga", "verilog", "vhdl"]),
+        ("ROS & robotique", &["ros", "ros2", "gazebo", "moveit", "slam", "navigation", "lidar", "robot", "robotics", "arm", "manipulator", "drone", "drones", "uav", "px4"]),
+        ("Capteurs & actionneurs", &["sensor", "sensors", "actuator", "imu", "gps", "telemetry", "mqtt", "modbus", "can-bus", "i2c", "spi"]),
+        ("IoT & domotique", &["iot", "homeassistant", "homekit", "mqtt", "zigbee", "z-wave", "matter", "smart-home", "embedded"]),
+    ]),
+    ("Sciences & recherche", &[
+        ("Physique & simulation", &["physics", "simulation", "simulator", "quantum", "molecular", "dynamics", "fem", "monte-carlo", "cuda", "gpu"]),
+        ("Mathématiques & algo", &["math", "mathematics", "algorithm", "algorithms", "numerical", "optimization", "graph", "graphs", "combinatorics", "cryptography"]),
+        ("Data science & stats", &["statistics", "statistical", "pandas", "numpy", "scipy", "matplotlib", "data-analysis", "visualization", "data-visualization", "jupyter", "notebook"]),
+        ("Bio-informatique & santé", &["bioinformatics", "genomics", "dna", "protein", "biopython", "health", "medical", "imaging", "radiology", "dicom"]),
+        ("Climat & environnement", &["climate", "weather", "environment", "carbon", "sustainability", "remote-sensing", "satellite", "gis"]),
+        ("Astronomie", &["astronomy", "astrophysics", "telescope", "nasa", "space", "orbital", "satellite", "fits"]),
+        ("Recherche reproductible", &["paper", "papers", "latex", "citation", "reproducible", "experiment", "experiments", "benchmark"]),
+    ]),
+    ("Outils de développement", &[
+        ("Éditeurs & IDE", &["vim", "neovim", "vscode", "idea", "jetbrains", "editor", "ide", "lsp", "language-server", "extension", "extensions", "plugin", "plugins"]),
+        ("Terminal & shell", &["terminal", "shell", "zsh", "bash", "fish", "tmux", "alacritty", "iterm", "warp", "wezterm", "cli", "tui"]),
+        ("Git & GitHub", &["git", "github", "gitlab", "bitbucket", "commit", "hooks", "actions", "workflows", "pr", "pull-request", "branch"]),
+        ("Qualité & tests", &["linter", "lint", "linting", "formatter", "formatters", "prettier", "eslint", "debugger", "testing", "tests", "unit-test", "e2e", "coverage", "static-analysis"]),
+        ("Productivité & dotfiles", &["dotfiles", "productivity", "snippets", "keyboard", "shortcuts", "automation", "themes", "wallpapers", "macos", "alfred", "raycast"]),
+    ]),
+    ("Design", &[
+        ("UI/UX & prototypage", &["ui", "ux", "figma", "prototype", "prototyping", "wireframe", "wireframes", "user-research", "design-system", "usability"]),
+        ("Typographie & fontes", &["font", "fonts", "typography", "typeface", "glyphs", "variable-fonts"]),
+        ("Icônes & illustrations", &["icons", "icon", "illustration", "illustrations", "svg", "vector", "graphic", "graphics", "logo", "logos"]),
+        ("Thèmes & palettes", &["theme", "themes", "palette", "palettes", "color", "colors", "dark-mode", "css", "tailwind"]),
+        ("Motion & animation", &["animations", "animation", "motion", "lottie", "gsap", "framer-motion", "css-animations", "transitions"]),
+    ]),
+];
+
 /// Affiliation d'une communauté à un domaine : compte les membres dont les
 /// tokens de texte/one-hot rencontrent la liste de signatures. Renvoie le
 /// domaine majoritaire si au moins `min_ratio` des membres y touchent.
@@ -1081,6 +1227,12 @@ fn domain_of(repos: &[RepoFeatures], members: &[usize]) -> Option<(&'static str,
         .iter()
         .map(|&i| tokenize(&repos[i].text).into_iter().collect())
         .collect();
+    domain_of_toks(&toks, members.len())
+}
+
+/// Même scoring de domaine, sur des tokens déjà calculés (partagé avec
+/// la recherche de sous-domaine pour ne pas re-tokeniser les membres).
+fn domain_of_toks(toks: &[std::collections::HashSet<String>], n: usize) -> Option<(&'static str, f32, usize)> {
     let mut best: Option<(&'static str, f32, usize)> = None;
     for (name, signatures) in DOMAINS {
         let sigs: std::collections::HashSet<&str> = signatures.iter().copied().collect();
@@ -1091,7 +1243,7 @@ fn domain_of(repos: &[RepoFeatures], members: &[usize]) -> Option<(&'static str,
         if hits == 0 {
             continue;
         }
-        let ratio = hits as f32 / members.len() as f32;
+        let ratio = hits as f32 / n as f32;
         // départage : ratio, puis nombre de hits, puis ordre du domaine
         let take = match best {
             Some((_, br, bh)) => ratio > br || (ratio == br && hits > bh),
@@ -1102,6 +1254,36 @@ fn domain_of(repos: &[RepoFeatures], members: &[usize]) -> Option<(&'static str,
         }
     }
     best
+}
+
+/// Sous-thème d'un domaine : premier sous-domaine de `SUB_DOMAINS` couvrant
+/// au moins 25 % des membres (départage ratio > hits > ordre).
+fn sub_domain_of(domain: &str, toks: &[std::collections::HashSet<String>], n: usize) -> Option<&'static str> {
+    let subs: &[(&str, &[&str])] = SUB_DOMAINS
+        .iter()
+        .find(|(d, _)| *d == domain)
+        .map(|(_, s)| *s)
+        .unwrap_or(&[]);
+    let mut best: Option<(&'static str, f32, usize)> = None;
+    for (name, sigs) in subs {
+        let set: std::collections::HashSet<&str> = sigs.iter().copied().collect();
+        let hits = toks
+            .iter()
+            .filter(|t| t.iter().any(|k| set.contains(k.as_str())))
+            .count();
+        if hits == 0 {
+            continue;
+        }
+        let ratio = hits as f32 / n.max(1) as f32;
+        let take = match best {
+            Some((_, br, bh)) => ratio > br || (ratio == br && hits > bh),
+            None => true,
+        };
+        if take && ratio >= 0.25 {
+            best = Some((name, ratio, hits));
+        }
+    }
+    best.map(|(n, _, _)| n)
 }
 
 /// Centroïde de features d'une communauté (moyenne des vecteurs membres).
@@ -1237,6 +1419,33 @@ mod tests {
             }
         }
         repos
+    }
+
+    #[test]
+    fn sous_domaines_et_labels_sans_langage() {
+        // blob IA avec forte dominante LLM
+        let mut repos = synth_repos();
+        for r in repos.iter_mut().take(40) {
+            r.text = "llm gpt llama transformers prompt chatbot inference vllm ollama tokenizer".into();
+        }
+        let toks: Vec<std::collections::HashSet<String>> = (0..40)
+            .map(|i| tokenize(&repos[i].text).into_iter().collect())
+            .collect();
+        // sous-domaine LLM détecté sur le blob IA
+        let sub = sub_domain_of("Intelligence artificielle", &toks, 40);
+        assert_eq!(sub, Some("LLM & grands modèles de langage"));
+        // un blob dominé par un langage seul ne produit PAS un label « Python »
+        let mut lang_only = synth_repos();
+        for r in lang_only.iter_mut() {
+            r.text = "python python python code".into();
+        }
+        let kws = top_keywords(&lang_only, &(0..40).collect::<Vec<_>>(), 6);
+        let kw_label = kws
+            .iter()
+            .find(|k| !LABEL_LANG_STOP.contains(&k.as_str()))
+            .cloned()
+            .unwrap_or_else(|| "communauté".to_string());
+        assert_ne!(kw_label.to_lowercase(), "python");
     }
 
     #[test]
