@@ -69,7 +69,7 @@ export default function RepoPanel({ repoId, onClose }: Props) {
             <div><span>Nouvelles stars 24 h</span><b>{signed(repo.growth_24h)}</b></div>
             <div><span>Nouvelles stars 7 j</span><b>{signed(repo.growth_7d)}</b></div>
             <div><span>Nouvelles stars 30 j</span><b>{signed(repo.growth_30d)}</b></div>
-            <div><span>Croissance nette 7 j</span><b title="Différence entre deux snapshots des compteurs GitHub — peut être négative.">{repo.net_growth_7d !== null ? `${repo.net_growth_7d > 0 ? '+' : ''}${fmt(repo.net_growth_7d)} ★` : '—'}</b></div>
+            <div><span>Croissance nette</span><b title="Différence entre deux snapshots des compteurs GitHub — peut être négative. L'intervalle affiché est la fenêtre RÉELLE entre les deux observations, pas un « 7 jours » de convention.">{repo.net_growth_7d !== null ? `${repo.net_growth_7d > 0 ? '+' : ''}${fmt(repo.net_growth_7d)} ★ / ${repo.net_growth_window_h != null ? `${repo.net_growth_window_h}h` : 'fenêtre inconnue'}` : '—'}</b></div>
             <div><span>Licence</span><b>{repo.license ?? '—'}</b></div>
           </div>
           {repo.data_coverage && (

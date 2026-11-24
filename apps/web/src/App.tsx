@@ -466,7 +466,7 @@ export default function App() {
         // 6. système planétaire : « clic galaxie » → vol + étoile amiral →
         //    les relations réelles du repo phare deviennent des planètes
         const g1 = [...galaxies].sort((a: any, b: any) => b.count - a.count)[1];
-        app.flyToGalaxy(g1.centroid[0], g1.centroid[1], g1.centroid[2], g1.radius);
+        app.flyToGalaxy(g1.id, g1.centroid[0], g1.centroid[1], g1.centroid[2], g1.radius);
         await runFrames(200);
         await runFrames(180);
         await snap('06-planets');
@@ -479,7 +479,7 @@ export default function App() {
         //    s'affichent.
         //    La cible est la galaxie la plus peuplée (g0, ≠ g1 du système
         //    précédent) : la désélection du système hors focus est validée.
-        app.flyToGalaxy(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius);
+        app.flyToGalaxy(g0.id, g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius);
         await runFrames(260);
         await snap('08-galaxy-isolated');
         // 9. retour à la vue globale : l'univers complet revient (focus cleared)
@@ -560,6 +560,96 @@ export default function App() {
     if (phase !== 'explore' || !location.search.includes('autoenter=1')) return;
     const t = setTimeout(async () => {
       try {
+        // ---- SUITE D'INTERACTIONS RÉELLES (audit : de vrais événements
+        // utilisateur à travers l'application React — pas des appels wasm) ----
+        const interact: Record<string, unknown> = {};
+        const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+        if (location.search.includes('interact=1')) {
+          const canvas = document.getElementById('scene') as HTMLCanvasElement;
+          const rect = () => canvas.getBoundingClientRect();
+
+          // 1. VITESSE CLAVIER RÉELLE : bascule le mode via le HUD (bouton
+          //    Réel de l'UI — en état atlas le bouton affiche « Atlas »),
+          //    maintien KeyW = accélération, relâche = décélère,
+          //    BLUR (alt-tab simulé) = TOUT relâché (régression P0 du return
+          //    prématuré : le listener blur est désormais enregistré).
+          const modeBtn = [...document.querySelectorAll('button')].find(
+            (b) => /atlas/i.test(b.textContent ?? ''),
+          );
+          modeBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+          await sleep(500);
+          window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', bubbles: true }));
+          await sleep(1200); // l'accélération progressive monte
+          interact.freeSpeedDuringKeyW = gu.stats()?.camera.speed ?? -1;
+          window.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyW', bubbles: true }));
+          window.dispatchEvent(new Event('blur')); // alt-tab : tout relâcher
+          await sleep(700);
+          const spDuring = (interact.freeSpeedDuringKeyW as number) ?? 0;
+          const spAfterBlur = gu.stats()?.camera.speed ?? -1;
+          interact.speedAfterBlur = spAfterBlur;
+          // le vol libre a une décélération progressive (amortissement) :
+          // « relâché par blur » = la vitesse s'est effondrée franchement
+          // (< 20 % de la vitesse sous touche) et continue de décroître.
+          interact.blurRelease = spAfterBlur < 0.2 * spDuring;
+          (modeBtn as HTMLElement | undefined)?.dispatchEvent(new MouseEvent('click', { bubbles: true })); // retour atlas
+          await sleep(500);
+
+          // 2. CLIC GALAXIE RÉEL aux coordonnées écran de son label : la
+          //    totalité du chemin React (pick → navigation typée) est prise
+          //    — le focus DOIT être le community_id EXACT de la galaxie.
+          const labs = gu.labels();
+          const gLabel = labs.find((l: any) => l.kind === 1) as any;
+          if (gLabel) {
+            const r = rect();
+            const kx = r.width / canvas.width;
+            const ky = r.height / canvas.height;
+            const gx = r.left + gLabel.x * kx;
+            const gy = r.top + gLabel.y * ky;
+            canvas.dispatchEvent(new MouseEvent('mousedown', { clientX: gx, clientY: gy, button: 0, bubbles: true }));
+            await sleep(120);
+            canvas.dispatchEvent(new MouseEvent('mouseup', { clientX: gx, clientY: gy, button: 0, bubbles: true }));
+            await sleep(900); // départ du vol
+            const nav = gu.navigation();
+            interact.galaxyClick = {
+              clickedLabelId: Number(gLabel.id),
+              navFocusId: nav?.focus_id ?? 0,
+              navSelKind: nav?.sel_kind ?? -1,
+              travelingMidFlight: nav?.traveling ?? false,
+              isolationByIdExact: nav?.focus_id === Number(gLabel.id),
+            };
+            // 3. ÉCHAP RÉEL en plein vol : la fiche galaxie est OUVERTE par
+            //    le clic → la 1re pression ferme la fiche, la 2e ANNULE le
+            //    voyage (arrêt sur place) ; l'isolement reste (on observe
+            //    toujours la galaxie).
+            window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', bubbles: true }));
+            await sleep(120);
+            window.dispatchEvent(new KeyboardEvent('keydown', { code: 'Escape', bubbles: true }));
+            await sleep(150);
+            const navAfterEsc = gu.navigation();
+            interact.escapeCancel = {
+              travelingAfterEsc: navAfterEsc?.traveling ?? true,
+              focusPreserved: navAfterEsc?.focus_id === Number(gLabel.id),
+            };
+            // 4. RETOUR VUE GLOBALE (vol hors sphère) : focus nettoyé.
+            gu.flyToPos(0, 0, 0, 1.6e6);
+            await sleep(1200);
+            interact.focusClearedAfterUniverse = (gu.navigation()?.focus_id ?? null) === null;
+          }
+
+          // 5. RESIZE RÉEL via ResizeObserver (retour P0 : l'observer est
+          //    désormais enregistré — le return prématuré l'empêchait)
+          const before = { w: canvas.width, h: canvas.height };
+          canvas.style.width = '800px';
+          await sleep(500); // l'observateur recadre le moteur
+          interact.resizeObserver = {
+            before,
+            after: { w: canvas.width, h: canvas.height },
+            reacted: canvas.width !== before.w,
+          };
+          canvas.style.width = '';
+          await sleep(400);
+        }
+
         await new Promise((r) => setTimeout(r, 6000)); // laisse la RAF tourner + streamer
         const stats = gu.stats();
         gu.app?.setDebugStage?.(0);
@@ -582,6 +672,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             uiE2E: true, stats, pixels,
+            interact: Object.keys(interact).length ? interact : undefined,
             labels: gu.labels().slice(0, 10),
             labelCount: gu.labels().length,
             meta: gu.meta(),
@@ -597,6 +688,32 @@ export default function App() {
     }, 1200);
     return () => clearTimeout(t);
   }, [phase]);
+
+  // ÉCHAP — navigation centralisée : ferme le panneau ouvert, sinon annule
+  // IMMÉDIATEMENT le voyage en cours (arrêt sur place, aucun mouvement
+  // résiduel). Effet dédié : dépend des sélections pour ne pas fermer un
+  // état périmé.
+  useEffect(() => {
+    if (phase !== 'explore') return;
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.code !== 'Escape' || e.type !== 'keydown' || e.repeat) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') {
+        (e.target as HTMLElement).blur();
+        return;
+      }
+      if (selectedGalaxy !== null) {
+        setSelectedGalaxy(null); // fermeture de la fiche galaxie (l'isolement reste : on observe toujours la galaxie)
+      } else if (selectedRepo !== null) {
+        setSelectedRepo(null);
+        gu.select(null);
+      } else {
+        gu.cancelTravel();
+      }
+    };
+    window.addEventListener('keydown', onEscape);
+    return () => window.removeEventListener('keydown', onEscape);
+  }, [phase, selectedGalaxy, selectedRepo]);
 
   // ---- événements canvas ----
   useEffect(() => {
@@ -640,16 +757,17 @@ export default function App() {
         const y = (e.clientY - r.top) * dpr();
         const hit = gu.pick(x, y);
         if (hit && (hit as PickHit).kind === 1) {
-          // galaxie : vol cinématique SEULEMENT + fiche galaxie.
-          // Fini le chainage automatique vers le projet phare : l'utilisateur
-          // observe, puis décide (bouton explicite dans la fiche).
+          // GALAXIE (type distinct) : vol cinématique + VUE ISOLÉE ouverte
+          // PAR IDENTITÉ DE COMMUNAUTÉ (l'id de galaxie n'atteint jamais
+          // le chemin repository) + fiche galaxie. Fini le chaînage
+          // automatique vers le projet phare : l'utilisateur décide.
           const g = hit as PickHit;
-          gu.flyToGalaxy(g.pos[0], g.pos[1], g.pos[2], g.radius);
+          gu.flyToGalaxy(Number(g.id), g.pos[0], g.pos[1], g.pos[2], g.radius);
           setSelectedRepo(null);
-          setSelectedGalaxy(g.id as number);
+          setSelectedGalaxy(Number(g.id));
         } else if (hit) {
-          // étoile (repo) : ouvre SON système solaire — vol cinématique,
-          // planètes = relations réelles, fiche du repo sur le côté
+          // ÉTOILE ou PLANÈTE (kinds 0 et 2) : les deux ciblent un repo —
+          // une planète voyage vers l'étoile canonique du repo lié.
           setSelectedRepo((hit as PickHit).id);
           gu.flyToRepo(BigInt((hit as PickHit).id));
         } else {
@@ -663,24 +781,53 @@ export default function App() {
       gu.wheel(e.deltaY);
     };
     const onCtx = (e: MouseEvent) => e.preventDefault();
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
-      gu.setKey(e.code, e.type === 'keydown');
-      if (e.code === 'Tab') e.preventDefault();
+
+    // touches actives : blur / onglet masqué / pointercancel doivent TOUT
+    // relâcher (sinon la caméra continue d'accélérer après un alt-tab en
+    // vol libre parce que le keyup n'arrivera jamais)
+    const pressed = new Set<string>();
+    const releaseAllKeys = () => {
+      for (const c of pressed) gu.setKey(c, false);
+      pressed.clear();
     };
+    const onKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return; // saisie recherche/réglages
+      if (e.type === 'keydown') pressed.add(e.code);
+      else pressed.delete(e.code);
+      gu.setKey(e.code, e.type === 'keydown');
+      // PAS d'interception globale de Tab : la navigation clavier de
+      // l'interface (focus boutons/panneaux) reste accessible.
+      // (Échap : géré par l'effet dédié ci-dessous)
+    };
+    const onBlur = () => releaseAllKeys();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') {
+        // reprise d'onglet : neutralise les mesures de qualité (frames
+        // aberrantes absorbées par la pause)
+        gu.onVisibilityResume();
+      } else {
+        // masquage : l'onglet peut perdre les keyup → tout relâcher
+        releaseAllKeys();
+      }
+    };
+    const onCancel = () => {
+      // interaction annulée (touch/pen/interruption système) : pas de drag
+      // fantôme qui continuerait la rotation au prochain mousemove
+      dragRef.current = null;
+      releaseAllKeys();
+    };
+
     canvas.addEventListener('mousedown', onDown);
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
     canvas.addEventListener('wheel', onWheel, { passive: false });
-        canvas.addEventListener('contextmenu', onCtx);
-    // reprise d'onglet : neutralise les mesures de qualité (frames aberrantes)
-    const onVis = () => {
-      if (document.visibilityState === 'visible') gu.onVisibilityResume();
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
+    canvas.addEventListener('contextmenu', onCtx);
+    canvas.addEventListener('pointercancel', onCancel);
     window.addEventListener('keydown', onKey);
     window.addEventListener('keyup', onKey);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVis);
     (onMove as any)._lastHover = 0;
     const ro = new ResizeObserver(() => {
       const r = canvas.getBoundingClientRect();
@@ -700,8 +847,12 @@ export default function App() {
       window.removeEventListener('mouseup', onUp);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('contextmenu', onCtx);
+      canvas.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('keyup', onKey);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('visibilitychange', onVis);
+      releaseAllKeys();
       ro.disconnect();
     };
   }, [phase]);

@@ -88,11 +88,16 @@ pub struct GlobalsUniform {
     pub filter_count: u32,   // nombre de langages filtrés (0 = tous)
     pub min_stars_log: f32,  // seuil de popularité (log10(stars+1)*100)
     pub _pad2: [f32; 3],     // aligne le struct sur 208 o (align 16 côté WGSL)
-    // Vue galaxie isolée : xyz = centre monde de la galaxie visitée,
-    // w = rayon de la sphère (0 = mode inactif, univers complet visible).
+    // Vue galaxie isolée : xyz = centre monde de la galaxie visitée, w =
+    // IDENTIFIANT DE COMMUNAUTÉ (0 = mode inactif). Le filtrage des étoiles
+    // est par IDENTITÉ EXACTE (community du repo), pas par sphère.
     pub focus: [f32; 4],
+    // Sphère géométrique de la galaxie isolée : xyz = centre, w = rayon.
+    // Utilisée par les couches DÉCORATIVES (agrégats, liens, voile, trou
+    // noir) qui ne portent pas d'identité de communauté.
+    pub focus_geo: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GlobalsUniform>() == 224);
+const _: () = assert!(std::mem::size_of::<GlobalsUniform>() == 240);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -113,7 +118,8 @@ pub struct StarInstGpu {
     pub flags: u32,
     pub lang: u32,
     pub stars_log: u32,
-    pub _pad: [u32; 2], // stride WGSL = 48 (struct arrondi à align 16)
+    pub community: u32, // identité de galaxie réelle du repo — filtrage exact
+    pub _pad: u32,
 }
 
 // Le stride WGSL d'un storage array<StarInst> est 48 : assert compile-time.
@@ -1240,14 +1246,10 @@ impl Renderer {
                 pass.set_bind_group(1, &self.sys_link_bg, &[SYSTEM_SLOT as u32 * TILE_UNIFORM_ALIGN as u32]);
                 pass.draw(0..self.sys_rings_count, 0..1);
             }
-            // planètes du système sélectionné
-            if stage != 1 && stage != 3 && self.system_count > 0 {
-                pass.set_pipeline(&self.planet_pipeline);
-                pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &self.sys_bg, &[]);
-                pass.draw(0..6, 0..self.system_count);
-            }
-            // étoiles
+            // étoiles (additives) avant les planètes : une planète OPAQUE
+            // devant une étoile doit la couvrir — l'ordre ancien (planètes
+            // avant étoiles) laissait les sprites additives briller À
+            // TRAVERS les planètes. Pas de depth buffer : painter's order.
             if stage != 1 && stage != 3 && !draws.star_draws.is_empty() && (mask & 1) != 0 {
                 pass.set_pipeline(&self.star_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
@@ -1258,7 +1260,8 @@ impl Renderer {
                     }
                 }
             }
-            // halos
+            // halos (voiles discrets) avant les planètes : une planète
+            // devant son étoile bloque aussi sa lueur
             if stage != 1 && stage != 3 && !draws.halo_draws.is_empty() && (mask & 8) != 0 {
                 pass.set_pipeline(&self.halo_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
@@ -1268,6 +1271,16 @@ impl Renderer {
                         pass.draw(0..6, d.first_instance..d.first_instance + d.instance_count);
                     }
                 }
+            }
+            // planètes du système sélectionné — DERNIER painter opaque :
+            // couvre les étoiles/halos situés derrière ; le masque
+            // « derrière le cœur stellaire » (planets.wgsl) gère le passage
+            // DERRIÈRE l'étoile hôte.
+            if stage != 1 && stage != 3 && self.system_count > 0 {
+                pass.set_pipeline(&self.planet_pipeline);
+                pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(1, &self.sys_bg, &[]);
+                pass.draw(0..6, 0..self.system_count);
             }
         }
 

@@ -138,9 +138,9 @@ export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Pr
                 className="galaxy"
                 onClick={() => {
                   // MÊME comportement qu'un clic 3D sur la galaxie : vol
-                  // cinématique + VUE ISOLÉE (le reste de l'univers disparaît,
-                  // étoiles agrandies, noms affichés) + fiche galaxie.
-                  gu.flyToGalaxy(g.centroid[0], g.centroid[1], g.centroid[2], g.radius);
+                  // cinématique + VUE ISOLÉE PAR IDENTITÉ (community_id
+                  // stable — pas une sphère) + fiche galaxie.
+                  gu.flyToGalaxy(g.id, g.centroid[0], g.centroid[1], g.centroid[2], g.radius);
                   onGalaxyPick(g.id);
                 }}
               >

@@ -75,8 +75,9 @@ pub fn generate(n: usize, seed: u64) -> Vec<(u64, [f64; 3], WireStar)> {
                 intensity: (0.12 + pop as f32 * 0.75),
                 lang: (h % 6) as u16 + 1,
                 stars_log: ((pop * 5.0 * 100.0) as u16).min(700),
+                community: (h % 8) as u16, // galaxies synthétiques : identité réelle simulée
                 flags: flags.bits(),
-                _pad: [0; 7],
+                _pad: [0; 5],
             };
             out.push((id, [pos.x, pos.y, pos.z], ws));
             id += 1;

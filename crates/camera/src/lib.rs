@@ -292,6 +292,13 @@ impl CameraRig {
         }
     }
 
+    /// Annulation IMMÉDIATE du voyage en cours (Échap ou interaction
+    /// utilisateur) : la caméra reste où elle est, orientation conservée,
+    /// aucune téléportation ni mouvement résiduel.
+    pub fn interrupt_travel(&mut self) {
+        self.transition = None;
+    }
+
     /// Voyage cinématique vers `target` (mode Atlas : orbite autour à `approach_dist`).
     pub fn fly_to(&mut self, target: DVec3, approach_dist: f64) {
         let dur = (0.9 + (self.pos.distance(target).max(1.0)).log10().max(0.0) * 0.35)

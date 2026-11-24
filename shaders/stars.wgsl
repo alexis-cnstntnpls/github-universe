@@ -23,7 +23,8 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
-    focus: vec4<f32>,    // xyz = centre monde de la galaxie isolée, w = rayon (0 = off)
+    focus: vec4<f32>,    // xyz = centre de la galaxie isolée, w = COMMUNITY_ID (0 = off)
+    focus_geo: vec4<f32>, // sphère de la vue isolée : xyz centre, w rayon (couches décoratives)
 };
 
 struct TileU {
@@ -39,7 +40,7 @@ struct StarInst {
     flags: u32,
     lang: u32,
     stars_log: u32,
-    _pad: u32,
+    community: u32, // identité de galaxie RÉELLE du repo (vue isolée)
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -86,22 +87,21 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
         return out0;
     }
 
-    // VUE GALAXIE ISOLÉE : focus.w > 0 → seules les étoiles de la sphère
-    // (centre monde focus.xyz, rayon focus.w) sont rendues — fondu court sur
-    // 8 % du rayon, le reste de l'univers disparaît entièrement.
+    // VUE GALAXIE ISOLÉE — PAR IDENTITÉ EXACTE (audit P0 navigation) :
+    // focus.w = COMMUNITY_ID + 1 (les ids commencent à 0 : python = 0 ;
+    // w = 0 reste « inactif »). Une étoile est rendue si et seulement si son
+    // community_id RÉEL correspond. Aucune sphère géométrique : les étoiles
+    // périphériques de la même communauté restent visibles, celles d'une
+    // galaxie voisine disparaissent même si leurs positions se croisent.
     var focus_fade = 1.0;
-    if (G.focus.w > 0.0) {
-        let world_abs = G.cam_pos.xyz + world;
-        let fr = G.focus.w;
-        focus_fade = 1.0 - smoothstep(fr, fr * 1.08, length(world_abs - G.focus.xyz));
-        if (focus_fade <= 0.02) {
-            out0.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
-            out0.uv = c;
-            out0.color = vec4<f32>(0.0);
-            out0.misc = vec4<f32>(0.0);
-            out0.extra = vec4<f32>(0.0);
-            return out0;
-        }
+    let focus_on = G.focus.w > 0.5;
+    if (focus_on && u32(G.focus.w) - 1u != s.community) {
+        out0.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
+        out0.uv = c;
+        out0.color = vec4<f32>(0.0);
+        out0.misc = vec4<f32>(0.0);
+        out0.extra = vec4<f32>(0.0);
+        return out0;
     }
 
     // filtres (langage / popularité) : sprite envoyé hors écran
@@ -133,7 +133,7 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
     let w = clip.w;
     // taille de base du cœur (px) — clamp min 1px pour garder des points visibles
     var base_px = clamp(size_world * G.proj_scale / w, 1.0, 44.0);
-    if (G.focus.w > 0.0) {
+    if (focus_on) {
         // SURBRILLANCE vue isolée : les étoiles de la galaxie visitée sont
         // ×2.6 plus grandes — des points minuscules deviennent des astres
         // lisibles (le clamp monte à 64 px pour l'étoile phare).

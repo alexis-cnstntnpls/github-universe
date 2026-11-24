@@ -216,7 +216,7 @@ pub mod wire {
     //!  4  : version u32 = 1
     //!  8  : depth u8, node_code u64 (Morton), anchor 3xf64
     //!  48 : n_stars u32, n_aggs u32, n_links u32, n_names u32
-    //!  64 : stars[n_stars]      (40 o chacun, voir WIRE_STAR_SIZE)
+    //!  64 : stars[n_stars]      (48 o chacun, voir WIRE_STAR_SIZE)
     //!      aggs[n_aggs]        (40 o)
     //!      links[n_links]      (24 o)
     //!      names : n_names x (u16 len + utf8) — aligné sur stars quand présent
@@ -225,7 +225,7 @@ pub mod wire {
     use thiserror::Error;
 
     pub const MAGIC: &[u8; 4] = b"GUR1";
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2; // v2 : WireStar.community (u16) occupe le padding
     pub const WIRE_STAR_SIZE: usize = 48;
     pub const WIRE_AGG_SIZE: usize = 40;
     pub const WIRE_LINK_SIZE: usize = 24;
@@ -253,10 +253,13 @@ pub mod wire {
         pub color: u32, // RGBA8
         pub pulse: f32,
         pub intensity: f32,
-        pub lang: u16,      // id de langage (0 = inconnu) — filtres
-        pub stars_log: u16, // log10(stars+1) * 100 — filtres popularité
+        pub lang: u16,       // id de langage (0 = inconnu) — filtres
+        pub stars_log: u16,   // log10(stars+1) * 100 — filtres popularité
+        /// identifiant de communauté (galaxie) RÉEL du repo — la vue isolée
+        /// filtre par IDENTITÉ exacte, pas par sphère géométrique (audit P0)
+        pub community: u16,
         pub flags: u8,
-        pub _pad: [u8; 7],
+        pub _pad: [u8; 5],
     }
 
     impl WireStar {
@@ -275,8 +278,9 @@ pub mod wire {
                 intensity: s.visual.intensity,
                 lang: 0,
                 stars_log: ((s.stars as f64 + 1.0).log10() * 100.0) as u16,
+                community: 0,
                 flags: s.visual.flags.bits(),
-                _pad: [0; 7],
+                _pad: [0; 5],
             }
         }
     }
@@ -464,6 +468,11 @@ pub struct RepoDetail {
     /// Croissance NETTE des stars entre deux snapshots de compteurs GitHub
     /// SIGNÉE : peut être négative. None = pas assez de snapshots.
     pub net_growth_7d: Option<i64>,
+    /// Intervalle RÉEL couvert par les deux snapshots utilisés (heures) —
+    /// jamais 7 jours de label si les observations couvrent moins (audit :
+    /// « ne pas présenter deux snapshots quelconques comme une croissance
+    /// nette sur 7 jours »).
+    pub net_growth_window_h: Option<i64>,
     /// Couverture réelle de la collecte (heures ingérées, fenêtres valables)
     pub data_coverage: DataCoverage,
     pub activity_score: Option<f32>,
@@ -589,8 +598,9 @@ mod tests {
                     intensity: 0.9,
                     lang: 7,
                     stars_log: 512,
+                    community: 3,
                     flags: StarFlags::SUPERNOVA.bits() | StarFlags::HALO.bits(),
-                    _pad: [0; 7],
+                    _pad: [0; 5],
                 },
                 WireStar {
                     id: 999_999_999,
@@ -601,8 +611,9 @@ mod tests {
                     intensity: 0.1,
                     lang: 0,
                     stars_log: 0,
+                    community: 3,
                     flags: 0,
-                    _pad: [0; 7],
+                    _pad: [0; 5],
                 },
             ],
             aggs: vec![WireAgg {

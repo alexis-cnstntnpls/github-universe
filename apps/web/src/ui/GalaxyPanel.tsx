@@ -108,8 +108,8 @@ export default function GalaxyPanel({
             <section>
               <h4>En croissance</h4>
               <div className="hint">
-                Nouvelles étoiles observées sur {d.coverage_hours} h de couverture
-                réelle — pas une extrapolation 24 h.
+                Nouvelles étoiles observées sur {d.coverage_hours} h d'archive
+                complète{d.covered_24h ? ' (fenêtre 24 h couverte)' : ' — fenêtre 24 h NON couverte : croissance mesurée sur un fragment, périmètre affiché, pas une extrapolation'}.
               </div>
               <ul className="repo-list">
                 {d.growing.slice(0, 6).map((r) => (
@@ -118,7 +118,7 @@ export default function GalaxyPanel({
                       {r.name}
                     </button>
                     <span className="lang-meta">
-                      +{r.gained_24h ?? 0} ★ observées (fenêtre couverte)
+                      +{r.gained_24h ?? 0} ★ observées ({d.coverage_hours} h d'archive)
                     </span>
                   </li>
                 ))}

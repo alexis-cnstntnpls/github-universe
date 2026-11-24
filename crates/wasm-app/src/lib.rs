@@ -14,11 +14,23 @@
 
 use gu_camera::CameraMode;
 use gu_engine::{Engine, EngineConfig, Stats};
+use serde::Serialize;
 use std::cell::RefCell;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::HtmlCanvasElement;
+
+/// État de navigation typé exposé à React (source de vérité = moteur).
+#[derive(Serialize)]
+pub struct NavState {
+    /// 0 Universe, 1 Galaxy, 2 Cluster, 3 Repository, 4 Planet, 5 BlackHole
+    pub sel_kind: u8,
+    pub sel_id: u64,
+    /// community_id de la vue isolée (0 = vue globale)
+    pub focus_id: Option<u32>, // None = pas de vue isolée (0 = python, id valide)
+    pub traveling: bool,
+}
 
 #[wasm_bindgen]
 pub struct UniverseApp {
@@ -377,9 +389,45 @@ impl UniverseApp {
         self.inner.borrow_mut().fly_to_pos([x, y, z], dist);
     }
 
+    /// Vol vers une galaxie + VUE ISOLÉE par identité de communauté.
+    /// `community` = communities.id (STABLE) — le filtrage n'est PAS
+    /// géométrique : les étoiles de la communauté exacte sont mises en
+    /// surbrillance, le reste de l'univers disparaît.
     #[wasm_bindgen(js_name = flyToGalaxy)]
-    pub fn fly_to_galaxy(&mut self, x: f64, y: f64, z: f64, radius: f64) {
-        self.inner.borrow_mut().fly_to_galaxy([x, y, z], radius);
+    pub fn fly_to_galaxy(&mut self, community: u32, x: f64, y: f64, z: f64, radius: f64) {
+        self.inner.borrow_mut().fly_to_galaxy(community, [x, y, z], radius);
+    }
+
+    /// Annulation immédiate du voyage en cours (Échap) : arrêt sur place.
+    #[wasm_bindgen(js_name = cancelTravel)]
+    pub fn cancel_travel(&mut self) {
+        self.inner.borrow_mut().cancel_travel();
+    }
+
+    /// État de navigation typé (source de vérité) : selection kind/id,
+    /// communauté isolée, voyage en cours — dérivé du moteur.
+    #[wasm_bindgen(js_name = navigation)]
+    pub fn navigation(&self) -> JsValue {
+        let e = self.inner.borrow();
+        let s = &e.selection;
+        let v = serde_wasm_bindgen::to_value(&crate::NavState {
+            sel_kind: match s {
+                gu_engine::Selection::Universe => 0,
+                gu_engine::Selection::Galaxy(_) => 1,
+                gu_engine::Selection::Cluster(_) => 2,
+                gu_engine::Selection::Repository(_) => 3,
+                gu_engine::Selection::Planet(_) => 4,
+                gu_engine::Selection::BlackHole => 5,
+            },
+            sel_id: match s {
+                gu_engine::Selection::Galaxy(id) | gu_engine::Selection::Cluster(id) => *id as u64,
+                gu_engine::Selection::Repository(id) | gu_engine::Selection::Planet(id) => *id,
+                gu_engine::Selection::Universe | gu_engine::Selection::BlackHole => 0,
+            },
+            focus_id: e.focus.map(|f| f.community),
+            traveling: e.camera.transition.is_some(),
+        });
+        v.unwrap_or(JsValue::NULL)
     }
 
     /// Action explicite « Visiter le projet phare » depuis la fiche galaxie.

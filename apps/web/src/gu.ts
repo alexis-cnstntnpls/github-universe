@@ -2,7 +2,7 @@
 // React ne gère que l'interface : tout le rendu 3D et les calculs spatiaux
 // vivent dans le wasm.
 
-import type { LabelHit, PickHit, Stats } from './types';
+import type { LabelHit, NavState, PickHit, Stats } from './types';
 
 // Le module wasm-pack (target web) est servi statiquement depuis /pkg.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -165,8 +165,17 @@ export class GuBridge {
   flyToPos(x: number, y: number, z: number, dist: number): void {
     this.app?.flyToPos(x, y, z, dist);
   }
-  flyToGalaxy(x: number, y: number, z: number, radius: number): void {
-    this.app?.flyToGalaxy(x, y, z, radius);
+  /** Vue galaxie isolée PAR IDENTITÉ (community_id stable), pas par sphère. */
+  flyToGalaxy(community: number, x: number, y: number, z: number, radius: number): void {
+    this.app?.flyToGalaxy(community, x, y, z, radius);
+  }
+  /** Annulation immédiate du voyage cinématique (Échap). */
+  cancelTravel(): void {
+    this.app?.cancelTravel();
+  }
+  /** État de navigation typé du moteur (source de vérité). */
+  navigation(): NavState | null {
+    return (this.app?.navigation() as NavState) ?? null;
   }
   visitGalaxyFlagship(x: number, y: number, z: number, radius: number): void {
     this.app?.visitGalaxyFlagship(x, y, z, radius);
