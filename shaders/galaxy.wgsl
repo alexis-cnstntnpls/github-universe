@@ -76,16 +76,27 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let rpx = radius * G.proj_scale / dist;
 
     // crossfade honnête (uniforme sur le quad, calculé au vertex) :
-    //  trop loin (< 8 px)   → invisible (les agg-points suffisent)
-    //  vue lointaine         → voile plein
-    //  structure résolue     → s'estompe (les vraies étoiles prennent le relais)
+    //  trop loin (< 8 px) → invisible (points-agrégats suffisants)
+    //  26 → 256 px        → voile PLEIN
+    //  256 → 640 px       → estompage : le nuage d'étoiles réelles prend
+    //                       le relais. L'ancienne plage (150 → 300 px)
+    //                       laissait un TROU visuel : le voile s'éteignait
+    //                       avant que les agg-points résolvent la structure.
     var opacity = 1.0;
     if (rpx < 8.0) {
         opacity = 0.0;
     } else if (rpx < 26.0) {
         opacity = smoothstep(8.0, 26.0, rpx);
-    } else if (rpx > 150.0) {
-        opacity = 1.0 - smoothstep(150.0, 300.0, rpx);
+    } else if (rpx > 256.0) {
+        // estompage vers un PLANCHER (0.35) — pas zéro : la lueur du disque
+        // reste lisible en approche serrée pendant que les vraies étoiles
+        // prennent le volume ; extinction complète seulement au niveau des
+        // étoiles (> 2048 px) où le système stellaire couvre le champ.
+        let f = smoothstep(256.0, 640.0, rpx);
+        opacity = mix(1.0, 0.35, f);
+        if (rpx > 2048.0) {
+            opacity *= 1.0 - smoothstep(2048.0, 4096.0, rpx);
+        }
     }
 
     // base écran : right/up caméra depuis la matrice inverse vue-projection

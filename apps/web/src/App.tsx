@@ -284,6 +284,79 @@ export default function App() {
     })();
   }, []);
 
+  // ---- mode E2E diagnostic stages : isole fond / bloom / scène ----
+  useEffect(() => {
+    if (!location.search.includes('e2e=diag')) return;
+    void (async () => {
+      const post = (o: unknown) =>
+        fetch('/__autotest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(o) }).catch(() => {});
+      try {
+        const mod = await gu.init();
+        const canvas = document.getElementById('scene') as HTMLCanvasElement;
+        const W = 1280, H = 720;
+        canvas.width = W; canvas.height = H;
+        canvas.style.width = `${W}px`; canvas.style.height = `${H}px`;
+        const inflight = new Set<string>();
+        let app: any;
+        (window as any).guCallbacks = {
+          onRegionRequest: (depth: number, code: number | string) => {
+            const key = `${depth}:${code.toString()}`;
+            if (inflight.has(key)) return;
+            inflight.add(key);
+            void fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(code.toString())}`)
+              .then(async (r) => { if (r.ok) { const buf = await r.arrayBuffer(); if (buf.byteLength > 64 && app) app.ingestRegion(new Uint8Array(buf)); } })
+              .catch(() => {})
+              .finally(() => inflight.delete(key));
+          },
+          onStats: () => {}, onPick: () => {}, onLabels: () => {},
+          onError: (m: string) => console.error('engine error', m),
+          onDeviceLost: (m: string) => console.error('device lost', m),
+          onReady: () => {},
+        };
+        app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: W, height: H, bloom: true, debug_offscreen: true }));
+        gu.app = app;
+        const [metaR, galR] = await Promise.all([fetch('/api/meta'), fetch('/api/galaxies')]);
+        const meta = await metaR.json();
+        const galaxies = await galR.json();
+        app.ingestMeta(JSON.stringify({ meta, galaxies }));
+        const snap = async (name: string) => {
+          app.frameManual(1 / 60);
+          await new Promise((r) => setTimeout(r, 80));
+          const px: Uint8Array | undefined = await app.readPixelsAsync();
+          if (!px) return;
+          const c = document.createElement('canvas');
+          c.width = W; c.height = H;
+          const ctx = c.getContext('2d')!;
+          const img = ctx.createImageData(W, H);
+          for (let i = 0, j = 0; i < px.length; i += 4, j += 4) {
+            img.data[j] = px[i + 2]; img.data[j + 1] = px[i + 1]; img.data[j + 2] = px[i]; img.data[j + 3] = 255;
+          }
+          ctx.putImageData(img, 0, 0);
+          await post({ shot: name, png: c.toDataURL('image/png').split(',')[1], stats: app.stats() });
+        };
+        // laisse les tuiles loaded + caméra stable (vue atlas initiale)
+        for (let i = 0; i < 90; i++) {
+          app.frameManual(1 / 60);
+          if (i % 20 === 19) await new Promise((r) => setTimeout(r, 120));
+        }
+        await snap('d1-full');
+        app.setDebugStage(1); // fond seul, direct vers la cible
+        await snap('d2-bg-only');
+        app.setDebugStage(2); // scène composite SANS bloom
+        await snap('d3-no-bloom');
+        app.setDebugStage(0); // retour pipeline complet
+        await snap('d4-full-again');
+        app.setDebugStage(9); // blit de la SCÈNE BRUTE (avant composite) — univers visible ?
+        await snap('d5-raw-scene');
+        await post({ step: 'diag-done' });
+        (document as any).title = 'DIAG OK';
+      } catch (e) {
+        (document as any).title = `DIAG ERROR ${String(e)}`;
+        await post({ error: String(e) });
+      }
+    })();
+  }, []);
+
   // ---- mode E2E screenshots : dump PNG du readback GPU à plusieurs distances ----
   useEffect(() => {
     if (!location.search.includes('e2e=shots')) return;
@@ -411,7 +484,7 @@ export default function App() {
 
   // ---- vérification WebGPU au démarrage ----
   useEffect(() => {
-    if (location.search.includes('autotest=1') || location.search.includes('e2e=real') || location.search.includes('e2e=shots')) return;
+    if (location.search.includes('autotest=1') || location.search.includes('e2e=real') || location.search.includes('e2e=shots') || location.search.includes('e2e=diag')) return;
     void (async () => {
       try {
         const info = await gu.checkWebGPU();
@@ -620,7 +693,7 @@ export default function App() {
     };
   }, [phase]);
 
-  if (location.search.includes('autotest=1') || location.search.includes('e2e=real') || location.search.includes('e2e=shots')) {
+  if (location.search.includes('autotest=1') || location.search.includes('e2e=real') || location.search.includes('e2e=shots') || location.search.includes('e2e=diag')) {
     return <canvas id="scene" width={640} height={360} style={{ position: 'fixed', left: 0, top: 0, width: 640, height: 360 }} />;
   }
   if (location.search.includes('shot=1')) {

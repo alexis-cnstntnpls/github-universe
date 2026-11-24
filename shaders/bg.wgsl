@@ -232,12 +232,20 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     var ray = dir0;
     let bh = black_hole(cam, &ray);
 
-    // NOIR ABSOLU — la bande galactique est un voile quasi imperceptible
+    // NOIR ABSOLU — le ciel de bord en bord doit rester PROFONDÉMENT noir.
+    // La bande galactique est TRÈS fine (±2σ ≈ 8°, l'ancienne largeur
+    // σ²=0.040 couvrait ±40° du ciel = le voile gris uniforme dénoncé par
+    // l'utilisateur) et ~40 % plus sombre : un soupçon de Voie lactée,
+    // plus un tapis.
     let lat = dot(ray, normalize(vec3<f32>(0.35, 0.82, 0.45)));
-    let band = exp(-lat * lat / 0.040);
+    let band = exp(-lat * lat / 0.0075);
     let dust = gu_fbm(ray * 3.0, 3u);
-    var col = vec3<f32>(0.0009, 0.0010, 0.0013);
-    col += vec3<f32>(0.020, 0.024, 0.036) * band * (0.25 + 0.75 * dust) * 0.20;
+    // PLANCHER DU CIEL : après ACES+gamma, 0.0009 linéaire ≈ 5.4/255 — un
+    // GRIS VISIBLE, le « fond pas vraiment noir ». Un ciel noir exige un
+    // plancher ~25× plus bas : 2.5e-5 → 0.9/255 post-tonemap (invisible),
+    // le dither spatial fait le reste de l'anti-banding.
+    var col = vec3<f32>(2.5e-5, 2.8e-5, 3.6e-5);
+    col += vec3<f32>(0.016, 0.019, 0.030) * band * (0.25 + 0.75 * dust) * 0.12;
 
     // étoiles de fond : disques nets, deux échelles
     let q = G.density;
