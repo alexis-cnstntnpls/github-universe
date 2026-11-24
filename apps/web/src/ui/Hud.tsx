@@ -1,24 +1,26 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { gu } from '../gu';
-import type { GalaxyInfo, LangInfo, SearchHit, Stats, UniverseMeta } from '../types';
+import type { GalaxyInfo, LangInfo, Stats, UniverseMeta } from '../types';
+import Topbar from './Topbar';
 
 interface Props {
   stats: Stats | null;
   meta: UniverseMeta | null;
   deviceLost: string | null;
   error: string | null;
+  selectedGalaxyId: number | null;
+  repoName: string | null;
   onCloseRepo: () => void;
   /** Clic sur une galaxie de la liste : ouvre sa vue isolée + sa fiche. */
   onGalaxyPick: (id: number) => void;
+  onHome: () => void;
 }
 
 const QUALITY_NAMES = ['Basse', 'Moyenne', 'Haute', 'Ultra'];
+const DEV_KEY = 'gu-dev-mode';
 
-export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Props) {
-  const [q, setQ] = useState('');
-  const [hits, setHits] = useState<SearchHit[] | null>(null);
-  const [searching, setSearching] = useState(false);
+export default function Hud({ stats, meta, deviceLost, error, selectedGalaxyId, repoName, onGalaxyPick, onHome }: Props) {
   const [mode, setMode] = useState<'atlas' | 'free'>('atlas');
   const [galaxies, setGalaxies] = useState<GalaxyInfo[]>([]);
   const [showGalaxies, setShowGalaxies] = useState(false);
@@ -30,6 +32,9 @@ export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Pr
   const [langs, setLangs] = useState<number[]>([]);
   const [langInfos, setLangInfos] = useState<LangInfo[]>([]);
   const [minStarsLog, setMinStarsLog] = useState(0); // log10 des étoiles, 0 = tout
+  const [devMode, setDevMode] = useState<boolean>(() => {
+    try { return localStorage.getItem(DEV_KEY) === '1'; } catch { return false; }
+  });
 
   useEffect(() => {
     void api.galaxies().then((g) => g && setGalaxies(g));
@@ -39,32 +44,14 @@ export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Pr
     void api.languages().then((l) => l && setLangInfos(l));
   }, []);
 
+  // Synchronise le mode caméra affiché avec la source de vérité (moteur).
   useEffect(() => {
-    if (!q.trim()) {
-      setHits(null);
-      setSearching(false);
-      return;
-    }
-    let active = true;
-    setSearching(true);
-    const t = setTimeout(async () => {
-      const r = await api.search(q.trim());
-      if (!active) return;
-      setHits(r?.hits ?? []);
-      setSearching(false);
-    }, 200);
-    return () => { active = false; clearTimeout(t); };
-  }, [q]);
+    if (stats) setMode(stats.mode === 'free' ? 'free' : 'atlas');
+  }, [stats?.mode]);
 
   const applyFilters = (l: number[], log10stars: number) => {
     const minStars = log10stars <= 0 ? 0 : Math.round(Math.pow(10, log10stars) - 1);
     gu.setFilters(JSON.stringify({ languages: l, min_stars: minStars }));
-  };
-
-  const goHit = async (h: SearchHit) => {
-    setHits(null);
-    setQ('');
-    await gu.navigateRepo(h.id, h.pos);
   };
 
   const toggleLang = (id: number) => {
@@ -73,86 +60,79 @@ export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Pr
     applyFilters(next, minStarsLog);
   };
 
-  const cam = stats?.camera;
-  const pos = cam ? cam.pos : [0, 0, 0];
+  const toggleDev = () => {
+    setDevMode((v) => {
+      const nv = !v;
+      try { localStorage.setItem(DEV_KEY, nv ? '1' : '0'); } catch {}
+      return nv;
+    });
+  };
+
+  const galaxyLabel = selectedGalaxyId != null
+    ? galaxies.find((g) => g.id === selectedGalaxyId)?.label ?? null
+    : null;
+
+  const level = stats?.focus_id != null ? 'Galaxie' : stats && stats.sel_kind >= 3 ? 'Système' : stats && stats.sel_kind === 1 ? 'Galaxie' : 'Univers';
 
   return (
     <>
-      <div className="topbar">
-        <div className="brand">GitHub&nbsp;Universe</div>
-        <div className="searchwrap">
-          <input
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && hits && hits.length > 0) void goHit(hits[0]);
-            }}
-            placeholder="Rechercher un repository…"
-            spellCheck={false}
-          />
-          {searching && <div className="dropdown dim">recherche…</div>}
-          {hits && hits.length > 0 && (
-            <div className="dropdown">
-              {hits.map((h) => (
-                <button key={String(h.id)} className="hit" onClick={() => void goHit(h)}>
-                  <span className="hit-name">{h.name}</span>
-                  <span className="hit-meta">
-                    {h.language ?? '—'} · ★ {h.stars.toLocaleString('fr-FR')}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-        <button
-          className={mode === 'atlas' ? 'chip active' : 'chip'}
-          onClick={() => {
-            gu.toggleMode();
-            setMode(mode === 'atlas' ? 'free' : 'atlas');
-          }}
-          title="Basculer Atlas / Exploration libre (Tab)"
-        >
-          {mode === 'atlas' ? '🗺 Atlas' : '🚀 Vol libre'}
-        </button>
-        <button className={showGalaxies ? 'chip active' : 'chip'} onClick={() => setShowGalaxies(!showGalaxies)}>
-          Galaxies
-        </button>
-        <button className={showSettings ? 'chip active' : 'chip'} onClick={() => setShowSettings(!showSettings)}>
-          Réglages
-        </button>
-      </div>
+      <Topbar
+        stats={stats}
+        galaxies={galaxies}
+        mode={mode}
+        showGalaxies={showGalaxies}
+        showSettings={showSettings}
+        galaxyLabel={galaxyLabel}
+        repoName={repoName}
+        onToggleMode={() => {
+          gu.toggleMode();
+          setMode(mode === 'atlas' ? 'free' : 'atlas');
+        }}
+        onToggleGalaxies={() => setShowGalaxies(!showGalaxies)}
+        onToggleSettings={() => setShowSettings(!showSettings)}
+        onHome={onHome}
+        onGalaxyPick={onGalaxyPick}
+      />
 
       {showGalaxies && (
         <div className="panel galaxies">
-          <div className="panel-title">Galaxies ({galaxies.length})</div>
+          <div className="panel-title">
+            Explorateur de galaxies ({galaxies.length})
+            <button className="close" onClick={() => setShowGalaxies(false)} aria-label="Fermer">✕</button>
+          </div>
           <div className="galaxy-list">
-            {galaxies.map((g) => (
-              <button
-                key={g.id}
-                className="galaxy"
-                onClick={() => {
-                  // MÊME comportement qu'un clic 3D sur la galaxie : vol
-                  // cinématique + VUE ISOLÉE PAR IDENTITÉ (community_id
-                  // stable — pas une sphère) + fiche galaxie.
-                  gu.flyToGalaxy(g.id, g.centroid[0], g.centroid[1], g.centroid[2], g.radius);
-                  onGalaxyPick(g.id);
-                }}
-              >
-                <span
-                  className="dot"
-                  style={{ background: `#${g.color.map((c) => c.toString(16).padStart(2, '0')).join('')}` }}
-                />
-                <span className="galaxy-name">{g.label}</span>
-                <span className="galaxy-count">{g.count.toLocaleString('fr-FR')} repos</span>
-              </button>
-            ))}
+            {[...galaxies]
+              .sort((a, b) => b.count - a.count)
+              .map((g) => (
+                <button
+                  key={g.id}
+                  className={g.id === selectedGalaxyId ? 'galaxy active' : 'galaxy'}
+                  onClick={() => {
+                    // MÊME comportement qu'un clic 3D sur la galaxie : vol
+                    // cinématique + VUE ISOLÉE PAR IDENTITÉ (community_id
+                    // stable — pas une sphère) + fiche galaxie.
+                    gu.flyToGalaxy(g.id, g.centroid[0], g.centroid[1], g.centroid[2], g.radius);
+                    onGalaxyPick(g.id);
+                  }}
+                >
+                  <span
+                    className="dot"
+                    style={{ background: `#${g.color.map((c) => c.toString(16).padStart(2, '0')).join('')}` }}
+                  />
+                  <span className="galaxy-name">{g.label}</span>
+                  <span className="galaxy-count">{g.count.toLocaleString('fr-FR')}</span>
+                </button>
+              ))}
           </div>
         </div>
       )}
 
       {showSettings && (
         <div className="panel settings">
-          <div className="panel-title">Réglages graphiques</div>
+          <div className="panel-title">
+            Filtres & réglages
+            <button className="close" onClick={() => setShowSettings(false)} aria-label="Fermer">✕</button>
+          </div>
           <label className="row">
             <span>Qualité</span>
             <select
@@ -252,21 +232,28 @@ export default function Hud({ stats, meta, deviceLost, error, onGalaxyPick }: Pr
               ))}
             </div>
           )}
+          <label className="row">
+            <span>Mode développeur</span>
+            <input type="checkbox" checked={devMode} onChange={toggleDev} />
+          </label>
         </div>
       )}
 
+      {/* HUD d'exploration : lisible, sans coordonnées scientifiques.
+          Les métriques techniques ne s'affichent qu'en mode développeur. */}
       <div className="statusbar">
-        <span>
-          📍 ({pos[0].toExponential(2)}, {pos[1].toExponential(2)}, {pos[2].toExponential(2)})
-          {cam?.transitioning ? ' · ✈ voyage…' : ''}
-        </span>
-        {stats && (
-          <span>
+        <span className="hud-level">{level}</span>
+        {galaxyLabel && <span className="hud-galaxy">{galaxyLabel}</span>}
+        {repoName && <span className="hud-repo">{repoName}</span>}
+        {stats?.traveling && <span className="hud-travel">voyage…</span>}
+        {meta?.data_freshness && <span className="dim hud-fresh">données : {meta.data_freshness}</span>}
+        {devMode && stats && (
+          <span className="hud-dev">
             {stats.fps.toFixed(0)} FPS · {stats.frame_ms.toFixed(1)} ms · {stats.star_instances.toLocaleString('fr-FR')} étoiles ·{' '}
-            {stats.draw_calls} draws · qualité {QUALITY_NAMES[stats.quality] ?? stats.quality}
+            {stats.draw_calls} draws · q{stats.quality} · rs{stats.render_scale.toFixed(2)} · vs{stats.view_scale.toFixed(2)} ·{' '}
+            ({stats.camera.pos.map((v) => v.toExponential(1)).join(', ')})
           </span>
         )}
-        {meta?.data_freshness && <span className="dim">données : {meta.data_freshness}</span>}
       </div>
 
       {deviceLost && <div className="banner danger">Périphérique GPU perdu : {deviceLost}</div>}

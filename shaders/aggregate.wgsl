@@ -24,6 +24,10 @@ struct Globals {
     focus_geo: vec4<f32>,
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
+    _pad3_0: f32,
+    _pad3_1: f32,
+    _pad3_2: f32,
+    view_scale: f32,
 };
 
 struct TileU {
@@ -96,7 +100,12 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
             return out;
         }
     }
-    let size_px = clamp(size_world * G.proj_scale / w, 1.0, 1400.0);
+    let size_px = clamp(size_world * G.proj_scale / w, 1.0, 800.0);
+    // En vue isolée, les gros nœuds agrégés s'estompent : les vraies étoiles
+    // remplacent le halo diffus (évite le « voile gris » derrière la galaxie).
+    if (G.focus.w > 0.5 && size_px > 140.0) {
+        focus_fade *= 1.0 - smoothstep(140.0, 420.0, size_px);
+    }
     let ndc_off = c * (size_px / G.resolution) * 2.0;
     out.clip = vec4<f32>(clip.xy + ndc_off * w, clip.zw);
     out.uv = c;
@@ -118,7 +127,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let wisp = 0.65 + 0.45 * gu_fbm(vec3<f32>(in.uv * 2.8, in.seed * 10.0), 2u);
     let profile = (exp(-r2 * 18.0) * 0.9 + exp(-r2 * 3.8) * 0.16 * wisp) * edge;
     let breathe = 1.0 + 0.05 * sin(G.time * 0.8 + in.misc.x * 12.0 + in.seed * 6.28);
-    let lum = (0.045 + in.misc.y * 0.038) * (0.55 + 0.55 * in.misc.x) * breathe;
+    let lum = (0.036 + in.misc.y * 0.030) * (0.55 + 0.55 * in.misc.x) * breathe;
     let fade = mix(1.0, 0.0, smoothstep(0.30, 0.95, in.misc.z));
     let a = profile * lum * fade * in.misc.w * in.color.a;
     // Noyau plus chaud, jupe colorée par le langage

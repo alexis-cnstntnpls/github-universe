@@ -100,8 +100,15 @@ pub struct GlobalsUniform {
     /// Base caméra en repère monde (orthonormale) pour billboards & galaxies.
     pub cam_right: [f32; 4],
     pub cam_up: [f32; 4],
+    pub _pad3: [f32; 3],
+    /// log10 de l'échelle de vue courante (distance caméra-cible en atlas,
+    /// |cam_pos| en vol libre) — sert à fade les effets « grande échelle »
+    /// (météores) quand on explore à l'échelle amas/système.
+    /// DERNIER champ : en WGSL un vec3 aurait align 16 ; 3 f32 gardent la
+    /// taille du struct à 288 (multiple de 16) et view_scale à l'offset 284.
+    pub view_scale: f32,
 }
-const _: () = assert!(std::mem::size_of::<GlobalsUniform>() == 272);
+const _: () = assert!(std::mem::size_of::<GlobalsUniform>() == 288);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -1084,32 +1091,36 @@ impl Renderer {
     /// ne sont pas garanties nulles à la création selon les implémentations.
     pub fn clear_targets(&self, device: &Device, queue: &Queue) {
         let mut enc = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("clear_targets") });
-        let views: Vec<&TextureView> = std::iter::once(&self.scene_view)
-            .chain(self.bloom_view.iter())
-            .chain(self.bloom_ping_view.iter())
-            .collect();
-        for v in views {
+        // La depth n'est attachée qu'à la cible pleine résolution (la scène) :
+        // les cibles bloom sont de tailles réduites et WebGPU exige que toutes
+        // les attachments d'une passe aient la même extent.
+        let mut clear_with = |view: &TextureView, with_depth: bool| {
             let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
                 label: Some("clear"),
                 color_attachments: &[Some(RenderPassColorAttachment {
-                    view: v,
+                    view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
                 })],
-                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
-                    depth_ops: Some(Operations {
-                        load: LoadOp::Clear(1.0),
-                        store: StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
+                depth_stencil_attachment: if with_depth {
+                    Some(RenderPassDepthStencilAttachment {
+                        view: &self.depth_view,
+                        depth_ops: Some(Operations { load: LoadOp::Clear(1.0), store: StoreOp::Store }),
+                        stencil_ops: None,
+                    })
+                } else {
+                    None
+                },
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             drop(pass);
+        };
+        clear_with(&self.scene_view, true);
+        for v in self.bloom_view.iter().chain(self.bloom_ping_view.iter()) {
+            clear_with(v, false);
         }
         queue.submit([enc.finish()]);
     }

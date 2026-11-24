@@ -30,6 +30,10 @@ struct Globals {
     focus_geo: vec4<f32>,
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
+    _pad3_0: f32,
+    _pad3_1: f32,
+    _pad3_2: f32,
+    view_scale: f32, // log10 échelle de vue (dernier champ : taille struct = 288)
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -75,18 +79,23 @@ fn meteors_pass(ray: vec3<f32>) -> vec3<f32> {
         let m = meteors[i];
         if (m.head.w <= 0.001) { continue; }
         let span = m.tail.xyz - m.head.xyz;
-        let t = clamp(dot(ray - m.head.xyz, span) / max(dot(span, span), 1e-7), 0.0, 1.0);
+        // Traînée courte : capée à ~3.4° d'arc le long du segment, quel que
+        // soit le span CPU (évite les longues barres qui barrent l'écran).
+        let span_len = length(span);
+        let t_cap = min(0.55, 0.06 / max(span_len, 1e-6));
+        let t = clamp(dot(ray - m.head.xyz, span) / max(dot(span, span), 1e-7), 0.0, t_cap);
         let near = normalize(mix(m.head.xyz, m.tail.xyz, t));
         let d = length(ray - near);
-        let w = max(m.tail.w, 0.85 * pixel);
+        // Épaisseur clampée à ~5 px à l'écran, quoi que contienne le buffer CPU.
+        let w = clamp(m.tail.w, 0.85 * pixel, 5.0 * pixel);
         let head_delta = ray - m.head.xyz;
         let head_d2 = dot(head_delta, head_delta);
         let w2 = w * w;
         // Skip exponentials where both contributions are imperceptible.
         if (d * d > 16.0 * w2 && head_d2 > 72.0 * w2) { continue; }
-        let profile = exp(-d * d / w2) * pow(1.0 - t, 1.25);
+        let profile = exp(-d * d / w2) * pow(1.0 - t, 2.6);
         let head_glow = exp(-head_d2 / (w2 * 4.5)) * 0.65;
-        let intensity = m.head.w * clamp(w / pixel, 0.22, 1.0);
+        let intensity = m.head.w * 0.30 * clamp(w / pixel, 0.22, 1.0);
         let tint = mix(vec3<f32>(0.95, 0.97, 1.0), vec3<f32>(0.55, 0.78, 1.0), t);
         col += tint * (profile + head_glow) * intensity;
     }
@@ -166,6 +175,13 @@ fn black_hole(cam: vec3<f32>, out_ray: ptr<function, vec3<f32>>) -> BHOut {
         return res;
     }
 
+    // Atténuation en zoom : view_scale = log10(distance caméra-cible).
+    // En vue atlas (~6.2) le trou noir garde toute sa splendeur ; dès qu'on
+    // zoome (view_scale < ~5.5), son disque/lentille lointain ne doit plus
+    // traverser l'écran (il passe à ~4% de luminosité, le bloom sature sinon).
+    let bh_dim = 1.0 - smoothstep(4.4, 5.6, G.view_scale);
+    let bh_keep = mix(1.0, 0.04, bh_dim);
+
     let p_close = cam + dir * t_close;
     let b = length(p_close);
     let d = b / BH_RS;
@@ -180,12 +196,15 @@ fn black_hole(cam: vec3<f32>, out_ray: ptr<function, vec3<f32>>) -> BHOut {
 
     // Lentille gravitationnelle lisse (atténue les étoiles dans la zone de cisaillement
     // extrême pour éviter les artefacts de grille en pointillés)
-    let dev = clamp(1.75 * BH_RS / max(b, 1.8 * BH_RS), 0.0, 1.65) * 0.58 * (1.0 - smoothstep(12.0, 16.0, d));
+    let dev = clamp(1.75 * BH_RS / max(b, 1.8 * BH_RS), 0.0, 1.65) * 0.42 * (1.0 - smoothstep(12.0, 16.0, d)) * (1.0 - 0.75 * bh_dim);
     if (b > 1.0 && d < 16.0) {
         let radial = normalize(p_close);
         *out_ray = normalize(dir - radial * dev);
     }
-    res.star_att = smoothstep(b_sh * 1.05, b_sh * 1.55, d);
+    // Dans la zone de lentille (d < 16), les étoiles de fond déviées forment
+    // des caustiques en traînées lumineuses artificielles : on les atténue
+    // fortement, sauf très près de l'ombre où l'anneau d'Einstein est joli.
+    res.star_att = smoothstep(b_sh * 1.05, b_sh * 1.55, d) * (0.22 + 0.78 * smoothstep(6.0, 15.0, d));
 
     // Anneau photonique fin + halo gravitationnel
     let rp = d - 2.63;
@@ -232,7 +251,8 @@ fn black_hole(cam: vec3<f32>, out_ray: ptr<function, vec3<f32>>) -> BHOut {
         }
     }
 
-    res.rgb = ring_col * ring * 0.82 + plasma;
+    res.rgb = (ring_col * ring * 0.82 + plasma) * bh_keep;
+    res.star_att = mix(res.star_att, 1.0, bh_dim);
     return res;
 }
 
@@ -270,20 +290,27 @@ fn fs(@builtin(position) frag: vec4<f32>) -> FragOut {
     let w = gu_fbm_warp(sample_ray * 2.6, 2u);
     let dust_lane = smoothstep(0.25, 0.72, w.x);
 
+    // Vue isolée (focus galaxie) : le fond doit s'effacer pour ne laisser
+    // que la communauté ciblée — pas de voile galactique gris derrière.
+    let focus_on = G.focus.w > 0.5;
+    let focus_dim = select(1.0, 0.045, focus_on);
+
     var col = vec3<f32>(0.00018, 0.00022, 0.00034);
     let mw_warm = vec3<f32>(0.022, 0.017, 0.028);
     let mw_cool = vec3<f32>(0.010, 0.018, 0.036);
-    col += mix(mw_cool, mw_warm, w.y) * band * dust_lane * 0.20;
+    col += mix(mw_cool, mw_warm, w.y) * band * dust_lane * 0.20 * focus_dim;
 
     // Étoiles de fond : 3 échelles nettes
     let q = G.density;
     let star_att = select(bh.star_att, 1.0, bh_hidden);
-    col += bg_stars(sample_ray, 46.0, 0.014 * q, 1.15, 0.2, 0.34) * star_att;
-    col += bg_stars(sample_ray, 130.0, 0.018 * q, 1.35, 0.8, 0.42) * star_att;
-    col += bg_stars(sample_ray, 260.0, 0.016 * q, 1.10, 1.0, 0.26) * star_att;
+    col += bg_stars(sample_ray, 46.0, 0.014 * q, 1.15, 0.2, 0.34) * star_att * focus_dim;
+    col += bg_stars(sample_ray, 130.0, 0.018 * q, 1.35, 0.8, 0.42) * star_att * focus_dim;
+    col += bg_stars(sample_ray, 260.0, 0.016 * q, 1.10, 1.0, 0.26) * star_att * focus_dim;
 
-    // Météores
-    col += meteors_pass(dir0);
+    // Météores : visibles en vue générale (view_scale = log10(distance) ≈ 6),
+    // éteints dès qu'on zoome (distance < ~10^5) ou en vue isolée.
+    let meteor_fade = smoothstep(4.6, 5.4, G.view_scale) * select(1.0, 0.0, focus_on);
+    col += meteors_pass(dir0) * meteor_fade;
 
     var out_depth = 1.0;
     if (!bh_hidden) {

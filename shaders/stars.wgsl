@@ -26,6 +26,10 @@ struct Globals {
     focus_geo: vec4<f32>,
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
+    _pad3_0: f32,
+    _pad3_1: f32,
+    _pad3_2: f32,
+    view_scale: f32,
 };
 
 struct TileU {
@@ -199,6 +203,28 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let core = mix(crisp, limb, smoothstep(2.6, 7.0, base_px));
         let glow = exp(-r2 * 9.0) * 0.10;
 
+        // Étoile résolue à l'écran (base_px > ~7) : véritable surface stellaire
+        // procédurale — granulation (cellules de convection), taches sombres,
+        // limb darkening physique I ∝ z^0.55, rotation lente de la surface.
+        // Évite la « grosse boule lumineuse floue » des halos artificiels.
+        let surf_gate = smoothstep(6.0, 14.0, base_px);
+        var core_surf = core;
+        if (surf_gate > 0.001) {
+            let z = sqrt(max(0.0, 1.0 - r2));
+            var p3 = vec3<f32>(in.uv.x, in.uv.y, z);
+            let ang = time * 0.06 + pulse * 6.2831;
+            let ca = cos(ang);
+            let sa = sin(ang);
+            p3 = vec3<f32>(p3.x * ca - p3.z * sa, p3.y, p3.x * sa + p3.z * ca);
+            let gran = gu_fbm(p3 * 7.0, 3u);
+            let spots = gu_fbm(p3 * 2.2 + vec3<f32>(13.7), 2u);
+            let spot_mask = smoothstep(0.60, 0.80, spots);
+            let surf = (0.40 + 1.10 * gran) * (1.0 - 0.55 * spot_mask);
+            let limb_phys = 0.32 + 0.68 * pow(z, 0.55);
+            core_surf = mix(core, surf * limb_phys, surf_gate);
+        }
+        let glow_s = glow * mix(1.0, 0.35, surf_gate);
+
         let spike_gate = smoothstep(3.0, 7.5, base_px);
         let ax = abs(in.uv.x);
         let ay = abs(in.uv.y);
@@ -222,10 +248,10 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
                  * 1.2 * fn_ * mix(1.0, wave, max(0.0, in.uv.x));
         }
 
-        let shape = core * (1.35 + 0.25 * tw) + glow + (spike_v + spike_h) * 0.18 * spike_gate * tw + ring + tail;
+        let shape = core_surf * (1.12 + 0.22 * tw) + glow_s + (spike_v + spike_h) * 0.18 * spike_gate * tw + ring + tail;
         let hotspot = exp(-r2 * 5.8);
-        let white = 0.28 * core * tw + 0.55 * hotspot;
-        let lum = min(shape * intensity * edge * in.extra.z, 6.5);
+        let white = (0.22 * core_surf * tw + 0.34 * hotspot) * mix(1.0, 1.15, surf_gate);
+        let lum = min(shape * intensity * edge * in.extra.z, 5.2);
         let col = mix(tint, vec3<f32>(1.0, 0.98, 0.95), white * 0.58);
         return vec4<f32>(col * lum, 1.0);
     } else {

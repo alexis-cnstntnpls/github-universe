@@ -160,6 +160,8 @@ pub struct Stats {
     pub focus_id: Option<u32>,
     /// un voyage cinématique est en cours
     pub traveling: bool,
+    /// log10 de l'échelle de vue (distance caméra-cible) — debug shaders
+    pub view_scale: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1390,6 +1392,14 @@ impl Engine {
                 let u = self.camera.up();
                 [u.x as f32, u.y as f32, u.z as f32, 0.0]
             },
+            _pad3: [0.0; 3],
+            view_scale: {
+                let d = match self.camera.mode {
+                    CameraMode::Atlas => self.camera.atlas.distance(),
+                    CameraMode::Free => self.camera.position().length(),
+                };
+                d.max(1.0).log10() as f32
+            },
         }
     }
 
@@ -1620,6 +1630,10 @@ impl Engine {
             },
             focus_id: self.focus.map(|f| f.community),
             traveling: self.camera.transition.is_some(),
+            view_scale: match self.camera.mode {
+                CameraMode::Atlas => self.camera.atlas.distance().max(1.0).log10() as f32,
+                CameraMode::Free => self.camera.position().length().max(1.0).log10() as f32,
+            },
         };
         if self.stats_accum % 30 == 0 {
             (self.callbacks.on_stats)(stats.clone());
@@ -1804,6 +1818,10 @@ impl Engine {
             synthetic: self.universe.meta.as_ref().map(|m| m.source.contains("SYNTHETIC")).unwrap_or(false),
             device: self.adapter_info.clone(),
             frame_index: self.frame_index,
+            view_scale: match self.camera.mode {
+                CameraMode::Atlas => self.camera.atlas.distance().max(1.0).log10() as f32,
+                CameraMode::Free => self.camera.position().length().max(1.0).log10() as f32,
+            },
             sel_kind: match self.selection {
                 Selection::Universe => 0,
                 Selection::Galaxy(_) => 1,
@@ -1866,7 +1884,7 @@ mod headless_tests {
                     distance: 0.0, speed: 0.0, transitioning: false,
                 },
                 synthetic: true, device: String::new(), frame_index: 0,
-                sel_kind: 0, sel_id: 0, focus_id: None, traveling: false,
+                sel_kind: 0, sel_id: 0, focus_id: None, traveling: false, view_scale: 0.0,
             };
             for _ in 0..5 {
                 stats = engine.frame(1.0 / 60.0);

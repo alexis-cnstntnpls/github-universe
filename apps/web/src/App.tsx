@@ -411,8 +411,8 @@ export default function App() {
         const galaxies = await galR.json();
         app.ingestMeta(JSON.stringify({ meta, galaxies }));
 
-        const snap = async (name: string) => {
-          app.setDebugStage(0);
+        const snap = async (name: string, keepStage = false) => {
+          if (!keepStage) app.setDebugStage(0);
           app.frameManual(1 / 60);
           await new Promise((r) => setTimeout(r, 60));
           const px: Uint8Array | undefined = await app.readPixelsAsync();
@@ -438,6 +438,19 @@ export default function App() {
           await new Promise((r) => setTimeout(r, 400));
           for (let i = 0; i < 20; i++) app.frameManual(1 / 60);
         };
+        // Attend que le voyage en cours soit réellement terminé (stats.traveling)
+        // avant de capturer : sinon le shot montre la caméra en plein vol.
+        const waitTravel = async (max = 1200) => {
+          let done = false;
+          for (let i = 0; i < max && !done; i++) {
+            app.frameManual(1 / 60);
+            if (i % 10 === 9) {
+              await new Promise((r) => setTimeout(r, 120));
+              done = !app.stats().traveling;
+            }
+          }
+          await runFrames(30);
+        };
 
         // 1. vue atlas initiale (ce que voit l'utilisateur au chargement)
         await runFrames(60);
@@ -445,33 +458,36 @@ export default function App() {
         // DIAGNOSTIC PAR COUCHE de l'objet brillant du centre écran :
         // 3 = fond seul, 5 = étoiles seules, 6 = agrégats seuls, 12 = halos seuls
         app.setDebugStage(3);
-        await snap('dbg-01-bg');
+        await snap('dbg-01-bg', true);
         app.setDebugStage(5);
-        await snap('dbg-01-stars');
+        await snap('dbg-01-stars', true);
         app.setDebugStage(6);
-        await snap('dbg-01-agg');
+        await snap('dbg-01-agg', true);
         app.setDebugStage(12);
-        await snap('dbg-01-halo');
+        await snap('dbg-01-halo', true);
         app.setDebugStage(0);
         // 2. zoom sur la galaxie la plus peuplée
         const g0 = [...galaxies].sort((a: any, b: any) => b.count - a.count)[0];
         app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius * 0.8);
-        await runFrames(90);
+        await waitTravel();
         await snap('02-galaxy');
         // 3. plus près
         app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius * 0.15);
-        await runFrames(90);
+        await waitTravel();
         await snap('03-cluster');
         // 4. au niveau des étoiles
         app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], 15000);
-        await runFrames(90);
+        await waitTravel();
         await snap('04-stars');
+        app.setDebugStage(3);
+        await snap('dbg-04-bg', true);
+        app.setDebugStage(0);
         // 5. très proche d'une étoile connue (react)
         const sr = await fetch('/api/search?q=react&limit=1').then((r) => r.json());
         const hit = sr.hits?.[0];
         if (hit) {
           app.flyToPos(hit.pos[0], hit.pos[1], hit.pos[2], 4000);
-          await runFrames(90);
+          await waitTravel();
           await snap('05-react-close');
           // 6. SYSTÈME PLANÉTAIRE RÉEL : le clic sur l'étoile (même flux que
           //    le onPick réel : flyToRepo) sélectionne l'étoile, les
@@ -479,7 +495,7 @@ export default function App() {
           //    s'ajuste automatiquement aux dimensions du système
           //    (l'audit dénonçait la distance fixe « trop zoomée »).
           app.flyToRepo(BigInt(hit.id));
-          await runFrames(260);
+          await waitTravel(1800);
           await snap('06-planets');
           // 7. une seconde plus tard : les orbites sont animées (les planètes bougent)
           await runFrames(60);
@@ -492,11 +508,11 @@ export default function App() {
         //    La cible est la galaxie la plus peuplée (g0, ≠ g1 du système
         //    précédent) : la désélection du système hors focus est validée.
         app.flyToGalaxy(g0.id, g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius);
-        await runFrames(260);
+        await waitTravel(1800);
         await snap('08-galaxy-isolated');
         // 9. retour à la vue globale : l'univers complet revient (focus cleared)
         app.flyToPos(0, 0, 0, 1.6e6);
-        await runFrames(150);
+        await waitTravel(1800);
         await snap('09-back-to-universe');
         await post({ step: 'shots-done' });
         document.title = 'SHOTS DONE';
@@ -907,12 +923,26 @@ export default function App() {
   return (
     <div className="explore">
       <canvas id="scene" ref={canvasRef} />
-      <Labels labels={labels} galaxyFocus={engineStats?.focus_id != null} />
+      <Labels
+        labels={labels}
+        galaxyFocus={engineStats?.focus_id != null}
+        onLabelClick={(l) => {
+          if (l.kind === 1) {
+            gu.flyToGalaxyById(Number(l.id));
+            setSelectedRepo(null);
+            setSelectedGalaxy(Number(l.id));
+          } else {
+            void gu.navigateRepo(l.id);
+          }
+        }}
+      />
       <Hud
         stats={engineStats}
         meta={meta}
         deviceLost={deviceLost}
         error={error}
+        selectedGalaxyId={selectedGalaxy}
+        repoName={picked && picked.kind !== 1 ? picked.name : null}
         onCloseRepo={() => {
           setSelectedRepo(null);
           gu.select(null);
@@ -920,6 +950,11 @@ export default function App() {
         onGalaxyPick={(id) => {
           setSelectedRepo(null);
           setSelectedGalaxy(id);
+        }}
+        onHome={() => {
+          gu.returnToUniverse();
+          setSelectedGalaxy(null);
+          setSelectedRepo(null);
         }}
       />
       {hover.hit && (

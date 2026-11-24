@@ -25,6 +25,10 @@ struct Globals {
     focus_geo: vec4<f32>,
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
+    _pad3_0: f32,
+    _pad3_1: f32,
+    _pad3_2: f32,
+    view_scale: f32,
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;

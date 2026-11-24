@@ -26,6 +26,10 @@ struct Globals {
     focus_geo: vec4<f32>,  // sphère géométrique
     cam_right: vec4<f32>,
     cam_up: vec4<f32>,
+    _pad3_0: f32,
+    _pad3_1: f32,
+    _pad3_2: f32,
+    view_scale: f32,
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -79,18 +83,20 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         opacity = smoothstep(8.0, 28.0, rpx);
     } else if (rpx > 240.0) {
         let f = smoothstep(240.0, 680.0, rpx);
-        opacity = mix(1.0, 0.28, f);
+        opacity = mix(1.0, 0.48, f); // plancher relevé : la structure galactique reste lisible jusqu'aux étoiles réelles
         if (rpx > 1800.0) {
             opacity *= 1.0 - smoothstep(1800.0, 3600.0, rpx);
         }
     }
 
-    // Isolation par IDENTITÉ EXACTE de communauté
+    // Isolation par IDENTITÉ EXACTE de communauté. En vue isolée, l'impostor
+    // de la galaxie ciblée est coupé : seules ses vraies étoiles (et les
+    // agrégats fins) doivent rester — pas de voile de disque vu de l'intérieur.
     if (G.focus.w > 0.5) {
         if (u32(G.focus.w) != u32(gx.gmeta.x)) {
             opacity = 0.0;
         } else {
-            opacity *= 0.45;
+            opacity = 0.0;
         }
     }
 
@@ -131,7 +137,7 @@ fn arm_density(theta: f32, r: f32, arms: f32, wind: f32, pitch: f32) -> f32 {
     let spacing = TAU / arms;
     let theta_arm = -wind * max(log(max(r, 1e-4) / pitch), 0.0);
     let d = abs(pmod(theta - theta_arm, spacing) - spacing * 0.5);
-    let w_ang = 0.42;
+    let w_ang = 0.30; // bras plus nets (moins diffus)
     return exp(-(d / w_ang) * (d / w_ang));
 }
 
@@ -179,8 +185,8 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         let a = arm_density(theta, r, arms, wind, pitch);
         let knots = pow(smoothstep(0.45, 0.85, fbm2), 1.6);
         let dust_lane = 0.65 + 0.35 * fbm1;
-        d += a * radial * (0.45 + 0.85 * dust_lane + 0.7 * knots) * 1.45;
-        d += radial * 0.22 * fbm1; // disque diffus
+        d += a * radial * (0.45 + 0.85 * dust_lane + 0.7 * knots) * 2.1;
+        d += radial * 0.12 * fbm1; // disque diffus
     } else if (shape < 1.5) {
         let prof = pow(max(1.0 - r, 0.0), 1.7) * r_cut;
         d += prof * (0.55 + 0.55 * fbm1) * 1.1;
@@ -199,7 +205,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let core = exp(-r * r / 0.025);
     let outer_tint = mix(in.color, vec3<f32>(0.55, 0.75, 1.0), 0.20 * fbm2);
     let col = mix(outer_tint, vec3<f32>(1.0, 0.93, 0.80), core * 0.68);
-    let lum = (0.07 + 0.09 * act + 0.05 * core) * edge_fade;
+    let lum = (0.15 + 0.18 * act + 0.10 * core) * edge_fade; // contraste renforcé à grande distance
 
     return vec4<f32>(col * d * lum * in.params.y, 0.0);
 }

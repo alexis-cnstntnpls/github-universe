@@ -2,7 +2,7 @@
 // React ne gère que l'interface : tout le rendu 3D et les calculs spatiaux
 // vivent dans le wasm.
 
-import type { LabelHit, NavState, PickHit, Stats } from './types';
+import type { GalaxyInfo, LabelHit, NavState, PickHit, Stats } from './types';
 import { api } from './api';
 
 // Le module wasm-pack (target web) est servi statiquement depuis /pkg.
@@ -210,10 +210,21 @@ export class GuBridge {
     this.navigationEpoch++;
     this.app?.flyToPos(x, y, z, dist);
   }
+  /** Retour à la vue globale : clear l'isolation galaxie + désélection + vol vers le centre. */
+  returnToUniverse(): void {
+    this.navigationEpoch++;
+    this.app?.returnToUniverse();
+  }
   /** Vue galaxie isolée PAR IDENTITÉ (community_id stable), pas par sphère. */
   flyToGalaxy(community: number, x: number, y: number, z: number, radius: number): void {
     this.navigationEpoch++;
     this.app?.flyToGalaxy(community, x, y, z, radius);
+  }
+  /** Vol vers une galaxie depuis son id (label 3D / liste) via les métadonnées moteur. */
+  flyToGalaxyById(id: number): void {
+    const gs = (this.galaxies() as GalaxyInfo[] | null) ?? [];
+    const g = gs.find((x) => Number(x.id) === id);
+    if (g) this.flyToGalaxy(Number(g.id), g.centroid[0], g.centroid[1], g.centroid[2], g.radius);
   }
   /** Annulation immédiate du voyage cinématique (Échap). */
   cancelTravel(): void {

@@ -40,6 +40,7 @@ export interface Stats {
   sel_id: number;
   focus_id: number | null; // community_id de la vue isolée (null = vue globale ; 0 = python, id VALIDE)
   traveling: boolean;
+  view_scale: number;
 }
 
 export interface NavState {
@@ -47,6 +48,7 @@ export interface NavState {
   sel_id: number;
   focus_id: number | null;
   traveling: boolean;
+  view_scale: number;
 }
 
 export interface PickHit {

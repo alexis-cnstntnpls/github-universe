@@ -5,10 +5,12 @@ interface Props {
   labels: LabelHit[];
   /** Vue galaxie isolée : labels plus grands et toujours visibles. */
   galaxyFocus?: boolean;
+  /** Clic sur un label = navigation vers l'objet (galaxie ou repository). */
+  onLabelClick?: (l: LabelHit) => void;
 }
 
 // Overlay HTML discret pour les labels contextuels (positions projetées par le moteur).
-export default function Labels({ labels, galaxyFocus = false }: Props) {
+export default function Labels({ labels, galaxyFocus = false, onLabelClick }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -46,13 +48,25 @@ export default function Labels({ labels, galaxyFocus = false }: Props) {
     <div className={galaxyFocus ? 'labels focus' : 'labels'}>
       {placed.map(({ l, x, y }) =>
         l.kind === 1 ? (
-          <div key={`g${String(l.id)}`} className="label galaxy-label" style={{ left: x, top: y }}>
+          <button
+            key={`g${String(l.id)}`}
+            className="label galaxy-label clickable"
+            style={{ left: x, top: y }}
+            onClick={() => onLabelClick?.(l)}
+            title={`${l.name} — cliquer pour voyager`}
+          >
             {l.name}
-          </div>
+          </button>
         ) : (
-          <div key={String(l.id)} className="label" style={{ left: x, top: y }}>
+          <button
+            key={String(l.id)}
+            className="label clickable"
+            style={{ left: x, top: y }}
+            onClick={() => onLabelClick?.(l)}
+            title={`${l.name} — cliquer pour voyager`}
+          >
             {l.name}
-          </div>
+          </button>
         ),
       )}
     </div>
