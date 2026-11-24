@@ -1,6 +1,5 @@
-// GitHub Universe — agrégats LOD : un sprite par nœud lointain de l'octree
-// (ou par galaxie entière). La taille croît avec log(nombre de repos), la
-// luminosité avec l'activité agrégée. Rendu additif doux.
+// GitHub Universe — agrégats LOD : mini-nébuleuses lumineuses et structurées
+// pour les nœuds lointains de l'octree.
 
 struct Globals {
     view_proj: mat4x4<f32>,
@@ -18,8 +17,13 @@ struct Globals {
     quality: f32,
     filter_count: u32,
     min_stars_log: f32,
-    focus: vec4<f32>,      // xyz centre, w = COMMUNITY_ID de la vue isolée (0 = off)
-    focus_geo: vec4<f32>, // sphère de la vue isolée : xyz centre, w rayon (couches décoratives)
+    _pad2_0: f32,
+    _pad2_1: f32,
+    _pad2_2: f32,
+    focus: vec4<f32>,      // xyz centre, w = COMMUNITY_ID + 1 (0 = off)
+    focus_geo: vec4<f32>,
+    cam_right: vec4<f32>,
+    cam_up: vec4<f32>,
 };
 
 struct TileU {
@@ -31,8 +35,12 @@ struct AggInst {
     centroid_size: vec4<f32>, // xyz = centroïde relatif ancre, w = rayon monde
     color: u32,
     activity: f32,
-    count_log: f32, // log10(count+1)
+    count_log: f32,
     flags: u32,
+    community: u32, // 0 = mixte, sinon community_id + 1
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0) var<uniform> G: Globals;
@@ -43,7 +51,8 @@ struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
-    @location(2) misc: vec4<f32>, // x = activity, y = count_log, z = lod blend
+    @location(2) misc: vec4<f32>, // x = activity, y = count_log, z = lod blend, w = focus_fade
+    @location(3) seed: f32,
 };
 
 @vertex
@@ -55,41 +64,45 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let c = corners[vi];
     let a = inst[ii];
     let world = T.anchor.xyz + a.centroid_size.xyz;
-    var clip = G.view_proj * vec4<f32>(world, 1.0);
-    // taille du sprite : fraction compacte du rayon du nœud — un agrégat lointain
-    // doit se lire comme une petite nébuleuse ponctuelle, pas comme un disque géant
-    let size_world = a.centroid_size.w * (0.34 + (1.0 - T.params.x) * 0.12);
+    let clip = G.view_proj * vec4<f32>(world, 1.0);
+    let size_world = a.centroid_size.w * (0.36 + (1.0 - T.params.x) * 0.12);
     var out: VOut;
     if (clip.w <= 0.01) {
-        // nœud derrière la caméra : hors écran (évite les quads dégénérés)
         out.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
         out.uv = c;
         out.color = vec4<f32>(0.0);
         out.misc = vec4<f32>(0.0);
+        out.seed = 0.0;
         return out;
     }
     let w = clip.w;
     var focus_fade = 1.0;
     if (G.focus.w > 0.5) {
-        // vue galaxie isolée : les agrégats du reste de l'univers disparaissent
-        // (agrégats = couches décoratives sans identité : sphère géométrique)
-        let world_abs = G.cam_pos.xyz + world;
-        let fr = G.focus_geo.w;
-        focus_fade = 1.0 - smoothstep(fr, fr * 1.08, length(world_abs - G.focus_geo.xyz));
+        if (a.community > 0u) {
+            if (u32(G.focus.w) != a.community) {
+                focus_fade = 0.0;
+            }
+        } else {
+            let world_abs = G.cam_pos.xyz + world;
+            let fr = G.focus_geo.w;
+            focus_fade = 1.0 - smoothstep(fr, fr * 1.08, length(world_abs - G.focus_geo.xyz));
+        }
         if (focus_fade <= 0.02) {
             out.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
             out.uv = c;
             out.color = vec4<f32>(0.0);
             out.misc = vec4<f32>(0.0);
+            out.seed = 0.0;
             return out;
         }
     }
-    let size_px = clamp(size_world * G.proj_scale / w, 1.0, 2048.0);
+    let size_px = clamp(size_world * G.proj_scale / w, 1.0, 1400.0);
     let ndc_off = c * (size_px / G.resolution) * 2.0;
     out.clip = vec4<f32>(clip.xy + ndc_off * w, clip.zw);
     out.uv = c;
     out.color = gu_unpack_rgba(a.color);
     out.misc = vec4<f32>(a.activity, a.count_log, T.params.x, focus_fade);
+    out.seed = fract(sin(dot(a.centroid_size.xyz, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
     return out;
 }
 
@@ -100,16 +113,15 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let r2 = dot(in.uv, in.uv);
     if (r2 > 1.0) { discard; }
     let r = sqrt(r2);
-    // fondu strict à 0 avant le bord du quad (sinon le gamma révèle le carré)
-    let edge = 1.0 - smoothstep(0.80, 0.98, r);
-    // profil radial : noyau dense (lisible) + jupe nébuleuse discrète
-    let profile = (exp(-r2 * 26.0) * 1.0 + exp(-r2 * 3.2) * 0.10) * edge;
-    // légère respiration selon l'activité
-    let breathe = 1.0 + 0.06 * sin(G.time * 0.8 + in.misc.x * 12.0);
-    // luminosité : log du nombre de repos + activité — volontairement feutrée
-    let lum = (0.055 + in.misc.y * 0.045) * (0.5 + 0.6 * in.misc.x) * breathe;
-    // fondu LOD : quand les enfants apparaissent, l'agrégat s'estompe
-    let fade = mix(1.0, 0.0, smoothstep(0.35, 0.95, in.misc.z));
+    let edge = 1.0 - smoothstep(0.75, 0.98, r);
+    // Texture nébuleuse légère pour casser l'aspect « tache uniforme »
+    let wisp = 0.65 + 0.45 * gu_fbm(vec3<f32>(in.uv * 2.8, in.seed * 10.0), 2u);
+    let profile = (exp(-r2 * 18.0) * 0.9 + exp(-r2 * 3.8) * 0.16 * wisp) * edge;
+    let breathe = 1.0 + 0.05 * sin(G.time * 0.8 + in.misc.x * 12.0 + in.seed * 6.28);
+    let lum = (0.045 + in.misc.y * 0.038) * (0.55 + 0.55 * in.misc.x) * breathe;
+    let fade = mix(1.0, 0.0, smoothstep(0.30, 0.95, in.misc.z));
     let a = profile * lum * fade * in.misc.w * in.color.a;
-        return vec4<f32>(min(in.color.rgb * a, vec3<f32>(32.0)), 1.0); // clamp anti-overflow f16
+    // Noyau plus chaud, jupe colorée par le langage
+    let col = mix(in.color.rgb, vec3<f32>(1.0, 0.96, 0.90), exp(-r2 * 14.0) * 0.35);
+    return vec4<f32>(min(col * a, vec3<f32>(32.0)), 1.0);
 }

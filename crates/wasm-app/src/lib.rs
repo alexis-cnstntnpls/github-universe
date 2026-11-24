@@ -404,6 +404,12 @@ impl UniverseApp {
         self.inner.borrow_mut().cancel_travel();
     }
 
+    /// Retour à la vue globale de l'univers (désactive l'isolation + vol vers [0,0,0]).
+    #[wasm_bindgen(js_name = returnToUniverse)]
+    pub fn return_to_universe(&mut self) {
+        self.inner.borrow_mut().return_to_universe();
+    }
+
     /// État de navigation typé (source de vérité) : selection kind/id,
     /// communauté isolée, voyage en cours — dérivé du moteur.
     #[wasm_bindgen(js_name = navigation)]

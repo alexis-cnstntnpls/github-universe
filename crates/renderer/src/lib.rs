@@ -21,6 +21,7 @@ use wgpu::*;
 pub const MAX_TILE_SLOTS: usize = 768;
 pub const TILE_UNIFORM_ALIGN: u64 = 256; // alignement des offsets dynamiques
 pub const SCENE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+pub const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
 pub const BLOOM_LEVELS: u32 = 4;
 /// Météores dessinés par le fond (couloirs célestes, voir `bg.wgsl`).
 pub const MAX_METEORS: usize = 16;
@@ -96,8 +97,11 @@ pub struct GlobalsUniform {
     // Utilisée par les couches DÉCORATIVES (agrégats, liens, voile, trou
     // noir) qui ne portent pas d'identité de communauté.
     pub focus_geo: [f32; 4],
+    /// Base caméra en repère monde (orthonormale) pour billboards & galaxies.
+    pub cam_right: [f32; 4],
+    pub cam_up: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<GlobalsUniform>() == 240);
+const _: () = assert!(std::mem::size_of::<GlobalsUniform>() == 272);
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -124,11 +128,11 @@ pub struct StarInstGpu {
 
 // Le stride WGSL d'un storage array<StarInst> est 48 : assert compile-time.
 const _: () = assert!(std::mem::size_of::<StarInstGpu>() == 48);
-const _: () = assert!(std::mem::size_of::<AggInstGpu>() == 32);
+const _: () = assert!(std::mem::size_of::<AggInstGpu>() == 48);
 
 /// Instance d'impostor de galaxie (vue lointaine) — statique, uploadée une
 /// fois au chargement du méta. La base réelle du disque ([eu, ev, en] du
-/// layout) garantit l'alignement sur les vraies étoiles. 80 octets.
+/// layout) garantit l'alignement sur les vraies étoiles. 96 octets.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GalaxyInstGpu {
@@ -137,15 +141,25 @@ pub struct GalaxyInstGpu {
     pub eu_wind: [f32; 4],      // axe θ=0 du disque ; w = constante de wind (2.6)
     pub ev_pitch: [f32; 4],     // second axe du plan ; w = pitch (0.07)
     pub en_act: [f32; 4],       // NORMALE du disque ; w = activité réelle 0..1
+    pub meta: [f32; 4],         // x = community_id + 1, y = arms, z/w = réservé
 }
 
 /// Nombre maximal de galaxies pouvant être rendues comme impostors.
 pub const MAX_GALAXIES: usize = 4096;
 
-/// Le stride WGSL du storage array<GalaxyInst> est 80 : assert compile-time.
-const _: () = assert!(std::mem::size_of::<GalaxyInstGpu>() == 80);
+/// Le stride WGSL du storage array<GalaxyInst> est 96 : assert compile-time.
+const _: () = assert!(std::mem::size_of::<GalaxyInstGpu>() == 96);
 
-/// Instance agrégat côté GPU (32 octets).
+/// Sommet de lien / anneau orbital côté GPU (32 octets).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct LinkVertGpu {
+    pub pos_w: [f32; 4], // xyz = pos relative ancre, w = poids / alpha
+    pub meta: [u32; 4],  // x = community_id + 1 (0 = système/univers), y/z/w = réservé
+}
+const _: () = assert!(std::mem::size_of::<LinkVertGpu>() == 32);
+
+/// Instance agrégat côté GPU (48 octets).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct AggInstGpu {
@@ -154,6 +168,8 @@ pub struct AggInstGpu {
     pub activity: f32,
     pub count_log: f32,
     pub flags: u32,
+    pub community: u32, // 0 = mixte, sinon community_id + 1
+    pub _pad: [u32; 3],
 }
 
 // ---------------------------------------------------------------------------
@@ -284,6 +300,7 @@ pub struct Renderer {
     link_pipeline: RenderPipeline,
     bright_pipeline: RenderPipeline,
     blur_pipeline: RenderPipeline,
+    upsample_pipeline: RenderPipeline,
     blur_ldr_pipeline: RenderPipeline,
     composite_pipeline: RenderPipeline,
     // layouts
@@ -304,6 +321,8 @@ pub struct Renderer {
     // cibles
     scene_tex: Texture,
     scene_view: TextureView,
+    depth_tex: Texture,
+    depth_view: TextureView,
     bloom_tex: Vec<Texture>,
     bloom_view: Vec<TextureView>,
     bloom_ping: Vec<Texture>,
@@ -350,6 +369,7 @@ fn record_post_pass(
     params: [f32; 2],
     resolution: [f32; 2],
     label: &str,
+    load_existing: bool,
 ) {
     #[repr(C)]
     #[derive(Clone, Copy, Pod, Zeroable)]
@@ -394,7 +414,10 @@ fn record_post_pass(
             view: dst_view,
             resolve_target: None,
             depth_slice: None,
-            ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+            ops: Operations {
+                load: if load_existing { LoadOp::Load } else { LoadOp::Clear(Color::BLACK) },
+                store: StoreOp::Store,
+            },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,
@@ -425,11 +448,13 @@ impl Renderer {
     }
 
     /// Anneaux d'orbites du système : segments locaux à l'étoile (le shader
-    /// links ajoute l'ancre uniforme). `[xyz, alpha]` par sommet.
-    pub fn write_system_rings(&mut self, queue: &Queue, verts: &[[f32; 4]]) {
+    /// links ajoute l'ancre uniforme).
+    pub fn write_system_rings(&mut self, queue: &Queue, verts: &[LinkVertGpu]) {
         let max = (MAX_PLANETS * 96 * 2) as u64;
         let n = verts.len().min(max as usize);
-        queue.write_buffer(&self.sys_link_buf, 0, bytemuck::cast_slice(&verts[..n]));
+        if n > 0 {
+            queue.write_buffer(&self.sys_link_buf, 0, bytemuck::cast_slice(&verts[..n]));
+        }
         self.sys_rings_count = n as u32;
     }
 
@@ -699,7 +724,7 @@ impl Renderer {
         // réservé (LineList, 2 verts/segment, 16 planètes × 96 segments max)
         let sys_link_buf = device.create_buffer(&BufferDescriptor {
             label: Some("sys_rings"),
-            size: (MAX_PLANETS as u64) * 96 * 2 * 16,
+            size: (MAX_PLANETS as u64) * 96 * 2 * std::mem::size_of::<LinkVertGpu>() as u64,
             usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -777,13 +802,14 @@ impl Renderer {
             blend: additive,
             write_mask: ColorWrites::ALL,
         });
-        let mk_pipe = |label: &str,
-                       layout: &PipelineLayout,
-                       module: &ShaderModule,
-                       vs: &str,
-                       fs: Option<&str>,
-                       topology: PrimitiveTopology,
-                       target: &Option<ColorTargetState>| {
+        let mk_pipe_depth = |label: &str,
+                             layout: &PipelineLayout,
+                             module: &ShaderModule,
+                             vs: &str,
+                             fs: Option<&str>,
+                             topology: PrimitiveTopology,
+                             target: &Option<ColorTargetState>,
+                             depth_stencil: Option<DepthStencilState>| {
             let frag = fs.map(|f| FragmentState {
                 module,
                 entry_point: Some(f),
@@ -801,34 +827,70 @@ impl Renderer {
                 },
                 fragment: frag,
                 primitive: PrimitiveState { topology, ..Default::default() },
-                depth_stencil: None,
+                depth_stencil,
                 multisample: MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
             })
         };
+        let mk_pipe = |label: &str,
+                       layout: &PipelineLayout,
+                       module: &ShaderModule,
+                       vs: &str,
+                       fs: Option<&str>,
+                       topology: PrimitiveTopology,
+                       target: &Option<ColorTargetState>| {
+            mk_pipe_depth(label, layout, module, vs, fs, topology, target, None)
+        };
+
+        let depth_write_always = Some(DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(CompareFunction::Always),
+            stencil: StencilState::default(),
+            bias: DepthBiasState::default(),
+        });
+        let depth_read_only = Some(DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(CompareFunction::LessEqual),
+            stencil: StencilState::default(),
+            bias: DepthBiasState::default(),
+        });
+        let depth_opaque = Some(DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(CompareFunction::Less),
+            stencil: StencilState::default(),
+            bias: DepthBiasState::default(),
+        });
 
         let bg_target = Some(ColorTargetState {
             format: SCENE_FORMAT,
             blend: None,
             write_mask: ColorWrites::ALL,
         });
-        let bg_pipeline = mk_pipe(
-            "bg", &bg_pl, &bg_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &bg_target,
+        let bg_pipeline = mk_pipe_depth(
+            "bg", &bg_pl, &bg_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &bg_target, depth_write_always,
         );
-        let planet_pipeline = mk_pipe(
-            "planets", &planet_pl, &planets_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target,
+        let planet_target = Some(ColorTargetState {
+            format: SCENE_FORMAT,
+            blend: Some(BlendState::ALPHA_BLENDING),
+            write_mask: ColorWrites::ALL,
+        });
+        let planet_pipeline = mk_pipe_depth(
+            "planets", &planet_pl, &planets_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &planet_target, depth_opaque,
         );
-        let star_pipeline = mk_pipe("stars", &scene_pl, &stars_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target);
+        let star_pipeline = mk_pipe_depth("stars", &scene_pl, &stars_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target, depth_read_only.clone());
         let post_target_ldr = Some(ColorTargetState {
             format: TextureFormat::Bgra8Unorm,
             blend: None,
             write_mask: ColorWrites::ALL,
         });
         let blur_ldr_pipeline = mk_pipe("blur_ldr", &post1_pl, &post_mod, "vs_quad", Some("fs_blur"), PrimitiveTopology::TriangleList, &post_target_ldr);
-        let halo_pipeline = mk_pipe("halo", &scene_pl, &stars_mod, "vs_halo", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target);
-        let agg_pipeline = mk_pipe("agg", &scene_pl, &agg_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target);
-        let link_pipeline = mk_pipe("links", &scene_pl, &links_mod, "vs", Some("fs"), PrimitiveTopology::LineList, &hdr_target);
+        let halo_pipeline = mk_pipe_depth("halo", &scene_pl, &stars_mod, "vs_halo", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target, depth_read_only.clone());
+        let agg_pipeline = mk_pipe_depth("agg", &scene_pl, &agg_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target, depth_read_only.clone());
+        let link_pipeline = mk_pipe_depth("links", &scene_pl, &links_mod, "vs", Some("fs"), PrimitiveTopology::LineList, &hdr_target, depth_read_only.clone());
         let galaxy_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("galaxy_pl"),
             bind_group_layouts: &[Some(&galaxy_bgl)],
@@ -852,18 +914,24 @@ impl Renderer {
             }),
             write_mask: ColorWrites::ALL,
         });
-        let galaxy_pipeline = mk_pipe("galaxy", &galaxy_pl, &galaxy_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &galaxy_target);
+        let galaxy_pipeline = mk_pipe_depth("galaxy", &galaxy_pl, &galaxy_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &galaxy_target, depth_read_only);
 
         let ldr_target = Some(ColorTargetState {
             format: config.surface_format,
             blend: None,
             write_mask: ColorWrites::ALL,
         });
-        let bright_pipeline = mk_pipe("bright", &post1_pl, &post_mod, "vs_quad", Some("fs_bright"), PrimitiveTopology::TriangleList, &hdr_target);
-        let blur_pipeline = mk_pipe("blur", &post1_pl, &post_mod, "vs_quad", Some("fs_blur"), PrimitiveTopology::TriangleList, &hdr_target);
+        let bright_target = Some(ColorTargetState {
+            format: SCENE_FORMAT,
+            blend: None,
+            write_mask: ColorWrites::ALL,
+        });
+        let bright_pipeline = mk_pipe("bright", &post1_pl, &post_mod, "vs_quad", Some("fs_bright"), PrimitiveTopology::TriangleList, &bright_target);
+        let blur_pipeline = mk_pipe("blur", &post1_pl, &post_mod, "vs_quad", Some("fs_blur"), PrimitiveTopology::TriangleList, &bright_target);
+        let upsample_pipeline = mk_pipe("upsample", &post1_pl, &post_mod, "vs_quad", Some("fs_upsample"), PrimitiveTopology::TriangleList, &hdr_target);
         let composite_pipeline = mk_pipe("composite", &post_pl, &post_mod, "vs_quad", Some("fs_composite"), PrimitiveTopology::TriangleList, &ldr_target);
 
-        let (scene_tex, scene_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view) =
+        let (scene_tex, scene_view, depth_tex, depth_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view) =
             Self::create_targets(device, config.width, config.height, config.render_scale);
 
         // bind groups post (scene comme source par défaut ; recréés au besoin)
@@ -901,6 +969,7 @@ impl Renderer {
             link_pipeline,
             bright_pipeline,
             blur_pipeline,
+            upsample_pipeline,
             blur_ldr_pipeline,
             composite_pipeline,
             globals_bgl,
@@ -930,6 +999,8 @@ impl Renderer {
             tiles: (0..MAX_TILE_SLOTS).map(|_| TileGpu::empty()).collect(),
             scene_tex,
             scene_view,
+            depth_tex,
+            depth_view,
             bloom_tex,
             bloom_view,
             bloom_ping,
@@ -948,6 +1019,7 @@ impl Renderer {
         height: u32,
         scale: f32,
     ) -> (
+        Texture, TextureView,
         Texture, TextureView,
         Vec<Texture>, Vec<TextureView>,
         Vec<Texture>, Vec<TextureView>,
@@ -968,22 +1040,29 @@ impl Renderer {
             let view = tex.create_view(&Default::default());
             (tex, view)
         };
-        let (mut scene_tex, scene_view) = mk(w, h, "scene");
         // usage COPY_SRC ajouté pour le readback de tests/benchmarks
-        scene_tex = {
-            let tex = device.create_texture(&TextureDescriptor {
-                label: Some("scene"),
-                size: Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: SCENE_FORMAT,
-                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            tex
-        };
+        let scene_tex = device.create_texture(&TextureDescriptor {
+            label: Some("scene"),
+            size: Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: SCENE_FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
         let scene_view = scene_tex.create_view(&Default::default());
+        let depth_tex = device.create_texture(&TextureDescriptor {
+            label: Some("scene_depth"),
+            size: Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
         let mut bloom_tex = Vec::new();
         let mut bloom_view = Vec::new();
         let mut bloom_ping = Vec::new();
@@ -997,7 +1076,7 @@ impl Renderer {
             bloom_ping.push(t2);
             bloom_ping_view.push(v2);
         }
-        (scene_tex, scene_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view)
+        (scene_tex, scene_view, depth_tex, depth_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view)
     }
 
     /// Recrée les cibles après redimensionnement / changement d'échelle.
@@ -1018,7 +1097,14 @@ impl Renderer {
                     depth_slice: None,
                     ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
                 })],
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.0),
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -1030,10 +1116,12 @@ impl Renderer {
 
     pub fn resize(&mut self, device: &Device, config: RenderConfig) {
         self.config = config;
-        let (scene_tex, scene_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view) =
+        let (scene_tex, scene_view, depth_tex, depth_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view) =
             Self::create_targets(device, config.width, config.height, config.render_scale);
         self.scene_tex = scene_tex;
         self.scene_view = scene_view;
+        self.depth_tex = depth_tex;
+        self.depth_view = depth_view;
         self.bloom_tex = bloom_tex;
         self.bloom_view = bloom_view;
         self.bloom_ping = bloom_ping;
@@ -1074,7 +1162,7 @@ impl Renderer {
         slot: usize,
         stars: &[StarInstGpu],
         aggs: &[AggInstGpu],
-        links: &[f32], // xyz + poids par sommet
+        links: &[LinkVertGpu],
     ) {
         let t = &mut self.tiles[slot];
         if !stars.is_empty() {
@@ -1108,7 +1196,7 @@ impl Renderer {
                 usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
             });
             t.link_buf = Some(buf);
-            t.link_count = (links.len() / 4) as u32;
+            t.link_count = links.len() as u32;
         } else {
             t.link_buf = None;
             t.link_count = 0;
@@ -1198,7 +1286,14 @@ impl Renderer {
                         store: StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: None,
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(1.0),
+                        store: StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -1406,7 +1501,7 @@ impl Renderer {
         // bright : scène -> bloom[0]
         record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
             &self.scene_view, &self.bloom_view[0], &self.bright_pipeline, slot,
-            [1.0 / w0 as f32, 1.0 / h0 as f32], [0.75, 0.0], [w0 as f32, h0 as f32], "bright");
+            [1.0 / w0 as f32, 1.0 / h0 as f32], [0.75, 0.0], [w0 as f32, h0 as f32], "bright", false);
         slot += 1;
         for i in 0..BLOOM_LEVELS as usize {
             let div = 1u32 << (i + 1);
@@ -1416,20 +1511,33 @@ impl Renderer {
             // flou H : bloom[i] -> ping[i]
             record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
                 &self.bloom_view[i], &self.bloom_ping_view[i], &self.blur_pipeline, slot,
-                texel, [0.0, 1.0], [w as f32, h as f32], "blurH");
+                texel, [0.0, 1.0], [w as f32, h as f32], "blurH", false);
             slot += 1;
             // flou V : ping[i] -> bloom[i]
             record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
                 &self.bloom_ping_view[i], &self.bloom_view[i], &self.blur_pipeline, slot,
-                texel, [0.0, 0.0], [w as f32, h as f32], "blurV");
+                texel, [0.0, 0.0], [w as f32, h as f32], "blurV", false);
             slot += 1;
             // downsample vers le niveau suivant
             if i + 1 < BLOOM_LEVELS as usize {
                 record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
                     &self.bloom_view[i], &self.bloom_view[i + 1], &self.bright_pipeline, slot,
-                    texel, [0.0, 0.0], [w as f32, h as f32], "downsample");
+                    texel, [0.0, 0.0], [w as f32, h as f32], "downsample", false);
                 slot += 1;
             }
+        }
+        // upsample additif : bloom[3] -> bloom[2] -> bloom[1] -> bloom[0]
+        for i in (1..BLOOM_LEVELS as usize).rev() {
+            let src_div = 1u32 << (i + 1);
+            let dst_div = 1u32 << i;
+            let sw = (w0 / src_div).max(1);
+            let sh = (h0 / src_div).max(1);
+            let dw = (w0 / dst_div).max(1);
+            let dh = (h0 / dst_div).max(1);
+            record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
+                &self.bloom_view[i], &self.bloom_view[i - 1], &self.upsample_pipeline, slot,
+                [1.0 / sw as f32, 1.0 / sh as f32], [0.55, 0.0], [dw as f32, dh as f32], "upsample", true);
+            slot += 1;
         }
     }
 

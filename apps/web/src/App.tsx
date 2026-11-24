@@ -442,6 +442,17 @@ export default function App() {
         // 1. vue atlas initiale (ce que voit l'utilisateur au chargement)
         await runFrames(60);
         await snap('01-atlas-initial');
+        // DIAGNOSTIC PAR COUCHE de l'objet brillant du centre écran :
+        // 3 = fond seul, 5 = étoiles seules, 6 = agrégats seuls, 12 = halos seuls
+        app.setDebugStage(3);
+        await snap('dbg-01-bg');
+        app.setDebugStage(5);
+        await snap('dbg-01-stars');
+        app.setDebugStage(6);
+        await snap('dbg-01-agg');
+        app.setDebugStage(12);
+        await snap('dbg-01-halo');
+        app.setDebugStage(0);
         // 2. zoom sur la galaxie la plus peuplée
         const g0 = [...galaxies].sort((a: any, b: any) => b.count - a.count)[0];
         app.flyToPos(g0.centroid[0], g0.centroid[1], g0.centroid[2], g0.radius * 0.8);
@@ -462,17 +473,18 @@ export default function App() {
           app.flyToPos(hit.pos[0], hit.pos[1], hit.pos[2], 4000);
           await runFrames(90);
           await snap('05-react-close');
+          // 6. SYSTÈME PLANÉTAIRE RÉEL : le clic sur l'étoile (même flux que
+          //    le onPick réel : flyToRepo) sélectionne l'étoile, les
+          //    relations réelles deviennent des planètes, et le cadrage
+          //    s'ajuste automatiquement aux dimensions du système
+          //    (l'audit dénonçait la distance fixe « trop zoomée »).
+          app.flyToRepo(BigInt(hit.id));
+          await runFrames(260);
+          await snap('06-planets');
+          // 7. une seconde plus tard : les orbites sont animées (les planètes bougent)
+          await runFrames(60);
+          await snap('07-planets-later');
         }
-        // 6. système planétaire : « clic galaxie » → vol + étoile amiral →
-        //    les relations réelles du repo phare deviennent des planètes
-        const g1 = [...galaxies].sort((a: any, b: any) => b.count - a.count)[1];
-        app.flyToGalaxy(g1.id, g1.centroid[0], g1.centroid[1], g1.centroid[2], g1.radius);
-        await runFrames(200);
-        await runFrames(180);
-        await snap('06-planets');
-        // 7. une seconde plus tard : les orbites sont animées (les planètes bougent)
-        await runFrames(60);
-        await snap('07-planets-later');
         // 8. VUE GALAXIE ISOLÉE (clic utilisateur sur une galaxie) :
         //    Le reste de l'univers disparaît, les étoiles de la galaxie
         //    sont agrandies/mises en surbrillance et TOUS leurs noms

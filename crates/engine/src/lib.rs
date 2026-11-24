@@ -24,8 +24,8 @@ use gu_camera::{CameraInfo, CameraMode, CameraRig, InputState};
 use gu_data_model::wire::RegionTile;
 use gu_data_model::{GalaxyShape, RepoId, UniverseMeta};
 use gu_renderer::{
-    DrawList, GlobalsUniform, PlanetInstGpu, RenderConfig, Renderer, SysUniform, TileUniform,
-    MAX_PLANETS, SYSTEM_SLOT, TILE_UNIFORM_ALIGN,
+    DrawList, GlobalsUniform, LinkVertGpu, PlanetInstGpu, RenderConfig, Renderer, SysUniform,
+    TileUniform, MAX_PLANETS, SYSTEM_SLOT, TILE_UNIFORM_ALIGN,
 };
 use gu_spatial::{Frustum, NodeCode, Ray};
 use serde::Serialize;
@@ -342,7 +342,7 @@ struct StarSystem {
 impl StarSystem {
     /// Anneaux d'orbites : segments LineList dans le plan orbital de chaque
     /// planète, LOCAUX à l'étoile (l'ancre vient de l'uniform de slot).
-    fn ring_verts(&self) -> Vec<[f32; 4]> {
+    fn ring_verts(&self) -> Vec<LinkVertGpu> {
         const SEG: usize = 96;
         let mut verts = Vec::with_capacity(SEG * 2 * self.planets.len());
         for (idx, p) in self.planets.iter().enumerate() {
@@ -356,8 +356,14 @@ impl StarSystem {
             for k in 0..SEG {
                 let a = pts[k];
                 let b = pts[(k + 1) % SEG];
-                verts.push([a.x as f32, a.y as f32, a.z as f32, alpha]);
-                verts.push([b.x as f32, b.y as f32, b.z as f32, alpha]);
+                verts.push(LinkVertGpu {
+                    pos_w: [a.x as f32, a.y as f32, a.z as f32, alpha],
+                    meta: [0, 1, 0, 0], // y = 1 => anneau orbital (toujours visible)
+                });
+                verts.push(LinkVertGpu {
+                    pos_w: [b.x as f32, b.y as f32, b.z as f32, alpha],
+                    meta: [0, 1, 0, 0],
+                });
             }
         }
         verts
@@ -747,11 +753,84 @@ impl Engine {
                         b[2][2] as f32,
                         g.activity.clamp(0.0, 1.0),
                     ],
+                    meta: [
+                        (g.id + 1) as f32,
+                        3.0,
+                        0.07,
+                        0.0,
+                    ],
                 }
             })
             .collect();
         self.renderer.write_galaxies(&self.queue, &inst);
+
+        // ACCUEIL DÉGAGÉ (audit UX « le trou noir se barre du centre ») :
+        // l'axe de visée du trou noir central ne doit être bouché par aucune
+        // galaxie brillante — sinon la première vue de l'univers montre une
+        // galaxie plein écran qui MASQUE l'ombre (constaté sur l'axe home
+        // par défaut : « Systèmes & langages — dotnet » à cos 0.99 de l'axe).
+        // Choisit l'orientation la plus dégagée, uniquement si la caméra est
+        // encore en état d'accueil vierge (jamais en cours d'exploration).
+        if self.camera.is_pristine_home() && !self.universe.galaxies.is_empty() {
+            if let Some((yaw, pitch)) = self.choose_home_orientation() {
+                self.camera.set_home_orientation(yaw, pitch);
+            }
+        }
         Ok(())
+    }
+
+    /// Orientation d'accueil la plus DÉGAGÉE : l'axe de visée caméra→[0,0,0]
+    /// TRAVERSE L'UNIVERS ENTIER — il ne doit pénétrer AUCUN disque
+    /// galactique NI DU CÔTÉ VISÉ (trou noir) NI DU CÔTÉ ANTIPÔDE (le fond
+    /// de la scène, derrière le trou noir : un impostor de galaxie sur
+    /// l'antipode s'intercale DEVANT le trou noir et masque totalement son
+    /// ombre — constaté : voile plein écran, « le trou noir se barre du
+    /// centre »). Rayon angulaire réel de chaque galaxie + marge.
+    fn choose_home_orientation(&self) -> Option<(f64, f64)> {
+        // (poids, direction centre, demi-angle du disque étendu + marge)
+        let gals: Vec<(f64, DVec3, f64)> = self
+            .universe
+            .galaxies
+            .iter()
+            .map(|g| {
+                let c = DVec3::from(g.centroid);
+                let dist = c.length().max(1.0);
+                (
+                    (g.count.max(1) as f64).ln().max(1.0),
+                    c / dist,
+                    ((g.radius * 1.25) / dist).atan() + 0.10,
+                )
+            })
+            .collect();
+        if gals.is_empty() {
+            return None;
+        }
+        use std::f64::consts::TAU;
+        let mut best: Option<(f64, f64, f64)> = None; // (coût, yaw, pitch)
+        for k in 0..32u32 {
+            let yaw = k as f64 * TAU / 32.0;
+            for pitch in [-0.28f64, -0.1, 0.1, 0.28] {
+                let dir = gu_camera::dir_from_yaw_pitch(yaw, pitch);
+                let mut cost = 0.0;
+                for sign in [1.0f64, -1.0] {
+                    let axis = dir * sign;
+                    for (w, c, ext) in &gals {
+                        let cos_axis = axis.dot(*c);
+                        let cos_cut = ext.cos().min(0.999);
+                        if cos_axis > cos_cut {
+                            // pénalité progressive dès que l'axe (ou son
+                            // antipode) pénètre le disque d'une galaxie
+                            cost += w * (cos_axis - cos_cut) / (1.0 - cos_cut);
+                        }
+                    }
+                }
+                cost += pitch.abs() * 0.2; // départage : cadrage léger préféré
+                if best.map_or(true, |(b, _, _)| cost < b) {
+                    best = Some((cost, yaw, pitch));
+                }
+            }
+        }
+        best.map(|(_, y, p)| (y, p))
     }
 
     /// Ingère une tuile binaire (GUR1) et upload ses buffers GPU.
@@ -814,6 +893,17 @@ impl Engine {
             CameraMode::Free => CameraMode::Atlas,
         };
         self.camera.set_mode(m);
+    }
+
+    /// Retour explicite à la vue globale de l'univers : désactive l'isolation,
+    /// désélectionne le système éventuel et vole vers le centre galactique.
+    pub fn return_to_universe(&mut self) {
+        self.focus = None;
+        self.apply_selection(Selection::Universe);
+        // 1.5e6 : à l'intérieur de la coquille des étoiles — aucune étoile ne
+        // peut s'intercaler devant le trou noir (cf. HOME_DISTANCE), l'ombre
+        // (~86 px) reste dominante au moment du retour.
+        self.camera.fly_to(DVec3::ZERO, 1.5e6);
     }
 
     pub fn fly_to_pos(&mut self, pos: [f64; 3], approach_dist: f64) {
@@ -926,8 +1016,19 @@ impl Engine {
             // voler vers un repo hors de la galaxie visitée (recherche, projet
             // similaire) → retour à l'univers complet
             self.clear_focus_if_outside(target);
-            let size_hint: f64 = 60.0;
-            self.camera.fly_to(DVec3::from(target), size_hint.max(approach_for(id)));
+            // Cadrage ESTIMÉ depuis la taille réelle de l'étoile (l'audit
+            // dénonçait la distance fixe 130 : le système de react/react
+            // s'étend à ~180 unités — vue « trop zoomée », planètes hors
+            // champ). Le recadrage exact a lieu dès que le système réel est
+            // construit (update_system_state → adjust_travel_distance).
+            let star_size = self
+                .universe
+                .star_info(id)
+                .map(|(s, _)| s.size.max(0.6) as f64)
+                .unwrap_or(4.0);
+            let est_extent = star_size * 7.6; // ~7-8 planètes avant les vraies relations
+            self.camera
+                .fly_to(DVec3::from(target), system_frame_distance(est_extent).max(35.0));
             self.select(Some(id));
             true
         } else {
@@ -995,6 +1096,8 @@ impl Engine {
             proj_scale,
             self.config.star_scale,
             self.focus,
+            &self.filter_langs,
+            self.filter_min_stars_log,
         );
         hit.map(|sp| PickHit {
             id: sp.id,
@@ -1136,6 +1239,24 @@ impl Engine {
                     self.system_retry = 0.4;
                     self.try_build_system(id);
                 }
+                // LE SYSTÈME VIENT D'ÊTRE CONSTRUIT : recadrer le voyage en
+                // cours avec les dimensions RÉELLES (orbites + rayons), pas
+                // l'estimation lancée au fly_to_repo. Le cadrage s'ajuste
+                // en vol, sans téléportation.
+                let just_built = self.system.as_ref().map(|s| s.star_id) == Some(id);
+                if just_built {
+                    if let Some(sys) = &self.system {
+                        let extent = sys
+                            .planets
+                            .iter()
+                            .map(|p| (p.orbit + p.radius) as f64)
+                            .fold(0.0f64, f64::max);
+                        if extent > 0.0 && self.camera.traveling_to(sys.center) {
+                            let d = system_frame_distance(extent);
+                            self.camera.adjust_travel_distance(d);
+                        }
+                    }
+                }
             }
         }
         if let Some(sys) = &mut self.system {
@@ -1260,6 +1381,14 @@ impl Engine {
                     f.radius as f32,
                 ],
                 None => [0.0, 0.0, 0.0, 0.0],
+            },
+            cam_right: {
+                let r = self.camera.right();
+                [r.x as f32, r.y as f32, r.z as f32, 0.0]
+            },
+            cam_up: {
+                let u = self.camera.up();
+                [u.x as f32, u.y as f32, u.z as f32, 0.0]
             },
         }
     }
@@ -1436,6 +1565,8 @@ impl Engine {
                 label_proj_scale,
                 self.config.star_scale,
                 self.focus,
+                &self.filter_langs,
+                self.filter_min_stars_log,
             )
             .into_iter()
             .map(|(id, name, x, y, kind)| LabelHit { id, name, x, y, kind })
@@ -1677,10 +1808,12 @@ impl Engine {
     }
 }
 
-fn approach_for(_id: RepoId) -> f64 {
-    // assez loin pour voir TOUT le mini-système solaire (orbites jusqu'à
-    // ~12× le rayon de l'étoile) sans être Avalé par le halo de l'étoile
-    130.0
+/// Distance caméra-cible cadrant `extent` (demi-taille du contenu à voir)
+/// verticalement avec une marge pour les panneaux latéraux de l'UI.
+/// fov_y atlas = 55° : d = extent / tan(fov/2) × 1.25 (marge panneaux + respiration).
+fn system_frame_distance(extent: f64) -> f64 {
+    let fov = 55f64.to_radians();
+    extent * 1.25 / (fov / 2.0).tan()
 }
 
 // ---------------------------------------------------------------------------
@@ -1811,58 +1944,47 @@ mod headless_tests {
         });
     }
 
-    /// Miroir CPU de la convention de normales de planets.wgsl — le cœur de
-    /// l'audit P0 « la composante Z utilise SYS.fwd ». Preuve par
-    /// contre-exemple : `fwd = quat·(−Z)` regarde l'intérieur de la scène,
-    /// MAIS l'hémisphère visible a z_vue NÉGATIF et l'axe +Z_vue correspond
-    /// à −fwd monde : la double négation fait que `+z·fwd` pointe VERS la
-    /// caméra. Un « correctif » naïf en `−z·fwd` casserait le terminateur
-    /// (jour/nuit inversés selon la phase orbitale). Ce test verrouille la
-    /// convention.
+    /// Miroir CPU de la convention de normales de planets.wgsl :
+    /// `fwd = quat·(−Z)` pointe VERS l'intérieur de la scène.
+    /// L'hémisphère visible de la planète pointe VERS la caméra (`−fwd`),
+    /// donc `n = bl.x·right + bl.y·up − z·fwd`.
     #[test]
     fn planet_normal_convention() {
         use glam::{Quat, Vec3};
-        // exactement la base uploadée par upload_system() :
         let q = Quat::IDENTITY;
         let right = q * Vec3::X;
         let up = q * Vec3::Y;
-        let fwd = q * Vec3::NEG_Z; // le regard
+        let fwd = q * Vec3::NEG_Z; // (0, 0, -1), vers l'intérieur de la scène
 
-        // — cas 1 : planète exactement DERRIÈRE sa position, ÉTOILE Droit
-        // devant (entre caméra et étoile) : la caméra voit la face JOUR.
-        // étoile cam-relative (système au centre de l'écran) :
         let star = Vec3::new(0.0, 0.0, -10.0);
-        // planète devant l'étoile, sur l'axe caméra-étoile :
-        let ppos = Vec3::new(0.0, 0.0, -8.0);
-        // fragment au centre du disque : bl = (0,0) → z = 1
-        let bl = Vec3::new(0.0, 0.0, 1.0);
-        let n = bl.x * right + bl.y * up + bl.z * fwd; // formule DU SHADER
-        // la normale doit pointer VERS la caméra (+Z monde ici) :
-        assert!(n.z < 0.0, "la face visible doit pointer vers la caméra");
-        // et l'éclairage : L = étoile − planète, pointing vers l'étoile ;
-        // la caméra voit la face pleinement éclairée
-        let l = (star - ppos).normalize();
+        let bl = Vec3::new(0.0, 0.0, 1.0); // centre du disque (z = 1)
+        let n = bl.x * right + bl.y * up - bl.z * fwd; // -z * fwd = (0, 0, +1) vers la caméra
+        assert!(n.z > 0.0, "la face visible doit pointer vers la caméra (+Z)");
+
+        // Cas 1 : planète DERRIÈRE l'étoile (étoile entre caméra et planète) → face JOUR visible
+        let ppos_behind = Vec3::new(0.0, 0.0, -12.0);
+        let l_behind = (star - ppos_behind).normalize(); // (0, 0, +1)
         assert!(
-            n.dot(l) > 0.99,
-            "planète devant l'étoile : face jour observable, dot = {}",
-            n.dot(l)
+            n.dot(l_behind) > 0.99,
+            "planète derrière l'étoile : face jour visible, dot = {}",
+            n.dot(l_behind)
         );
 
-        // — cas 2 : planète latérale (étoile sur la gauche écran) : le limbe
-        // côté étoile est éclairé, le limbe opposé est nuit.
+        // Cas 2 : planète DEVANT l'étoile (entre caméra et étoile) → face NUIT visible
+        let ppos_front = Vec3::new(0.0, 0.0, -8.0);
+        let l_front = (star - ppos_front).normalize(); // (0, 0, -1)
+        assert!(
+            n.dot(l_front) < -0.99,
+            "planète devant l'étoile : face nuit visible, dot = {}",
+            n.dot(l_front)
+        );
+
+        // Cas 3 : planète latérale (étoile à gauche écran) : limbe gauche éclairé, droit nuit
         let ppos2 = Vec3::new(3.0, 0.0, -10.0);
-        let l2 = (star - ppos2).normalize(); // (−1, 0, 0)
-        let left = Vec3::new(-1.0, 0.0, 0.0) * right + 0.0 * up + 0.0 * fwd; // limbe gauche (bl.x=−1)
-        let right_limb = Vec3::new(1.0, 0.0, 0.0) * right; // limbe droit
+        let l2 = (star - ppos2).normalize(); // (-1, 0, 0)
+        let left = Vec3::new(-1.0, 0.0, 0.0) * right;
+        let right_limb = Vec3::new(1.0, 0.0, 0.0) * right;
         assert!(left.dot(l2) > 0.9, "le limbe côté étoile est éclairé");
         assert!(right_limb.dot(l2) < -0.9, "le limbe opposé est nuit");
-
-        // — contre-preuve : la version « corrigée » à tort (−z·fwd) INVERSERAIT
-        // jour et nuit (bug que l'audit demandait d'éviter) :
-        let n_flipped = bl.x * right + bl.y * up - bl.z * fwd;
-        assert!(
-            n_flipped.dot(l) < -0.99,
-            "le flip naïf ferait voir la face nuit : il NE faut PAS l'appliquer"
-        );
     }
 }

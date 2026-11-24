@@ -644,9 +644,13 @@ pub fn layout_graph(
             .collect();
     }
 
-    // 3. galaxies sur sphère de Fibonacci
-    let g = merged.len();
-    let galaxy_centers = fibonacci_sphere(g, UNIVERSE_HALF_EXTENT * 0.62);
+    // 3. galaxies : sphère de Fibonacci + relaxation sémantique déterministe
+    //    (les communautés similaires se rapprochent tout en gardant un espacement sain)
+    let comm_cents: Vec<SparseVec> = merged
+        .iter()
+        .map(|(_, m)| community_centroid(vectors, m))
+        .collect();
+    let galaxy_centers = semantic_galaxy_centers(&comm_cents, UNIVERSE_HALF_EXTENT * 0.62);
 
     // 4. par galaxie : k-means → amas, puis layout interne
     let mut stars_out: Vec<Star> = Vec::with_capacity(n);
@@ -664,7 +668,7 @@ pub fn layout_graph(
         let k = ((count as f64).sqrt() / 2.2).ceil().clamp(1.0, 48.0) as usize;
         let sub_vecs: Vec<&SparseVec> = members.iter().map(|&i| &vectors[i]).collect();
         let seed = hash64(repos[members[0]].id);
-        let (assign, _centroids) = kmeans(&sub_vecs, k, 30, seed);
+        let (assign, cl_centroids) = kmeans(&sub_vecs, k, 30, seed);
 
         // centroïdes d'amas en spirale autour du centre de galaxie
         let arms = match shape {
@@ -678,6 +682,38 @@ pub fn layout_graph(
         }
         let mut sorted_clusters: Vec<(usize, Vec<usize>)> = cluster_groups.into_iter().collect();
         sorted_clusters.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+        // Ordonnancement glouton par similarité cosinus entre centroïdes d'amas
+        // pour que les amas sémantiquement proches soient voisins sur les bras.
+        if sorted_clusters.len() > 2 && !cl_centroids.is_empty() {
+            let mut ordered = Vec::with_capacity(sorted_clusters.len());
+            let mut used = vec![false; sorted_clusters.len()];
+            ordered.push(sorted_clusters[0].clone());
+            used[0] = true;
+            for _ in 1..sorted_clusters.len() {
+                let last_c = ordered.last().unwrap().0;
+                let mut best_idx = None;
+                let mut best_sim = f32::NEG_INFINITY;
+                for (idx, (cid_k, _)) in sorted_clusters.iter().enumerate() {
+                    if used[idx] {
+                        continue;
+                    }
+                    let sim = if last_c < cl_centroids.len() && *cid_k < cl_centroids.len() {
+                        cosine(&cl_centroids[last_c], &cl_centroids[*cid_k])
+                    } else {
+                        0.0
+                    };
+                    if sim > best_sim {
+                        best_sim = sim;
+                        best_idx = Some(idx);
+                    }
+                }
+                if let Some(bi) = best_idx {
+                    used[bi] = true;
+                    ordered.push(sorted_clusters[bi].clone());
+                }
+            }
+            sorted_clusters = ordered;
+        }
 
         // couleur moyenne de la galaxie = couleur du langage dominant
         let lang_counts = dominant_language(repos, members);
@@ -732,7 +768,7 @@ pub fn layout_graph(
             let arm = ci % arms;
             // centroïde d'amas calculé sur les positions FINALES des étoiles
             let mut acc = DVec3::ZERO;
-            let mut cmax = 0.0f64;
+            let mut cl_positions: Vec<DVec3> = Vec::with_capacity(m);
             for &ri in cl_members.iter() {
                 let id = repos[ri].id;
                 let h1 = hash01(id);
@@ -778,11 +814,17 @@ pub fn layout_graph(
                 let pos_arr = clamp_to_universe(pos);
                 let pos_v = DVec3::from(pos_arr);
                 acc += pos_v;
-                cmax = cmax.max((pos_v - center).length());
+                cl_positions.push(pos_v);
                 stars_out.push(make_star(&repos[ri], pos_arr, *cid, cluster_id));
             }
             let ccenter = acc / (m as f64).max(1.0);
-            let cluster_radius = (cmax * 0.75).max(galaxy_radius * 0.03);
+            // Rayon de l'amas mesuré depuis SON PROPRE centroïde `ccenter`
+            // (et non depuis le centre de la galaxie).
+            let cmax = cl_positions
+                .iter()
+                .map(|p| (*p - ccenter).length())
+                .fold(0.0f64, f64::max);
+            let cluster_radius = (cmax * 0.90).max(galaxy_radius * 0.03);
             galaxy_activity += cl_members.iter().map(|&i| repos[i].activity).sum::<f32>();
             clusters_out.push(gu_data_model::ClusterInfo {
                 id: cluster_id,
@@ -862,6 +904,47 @@ pub fn galaxy_basis(seed: u64) -> (DVec3, DVec3, DVec3) {
     let eu = en.cross(a).normalize();
     let ev = en.cross(eu).normalize();
     (eu, ev, en)
+}
+
+/// Positionnement sémantique déterministe des centres de galaxies : part de
+/// la sphère de Fibonacci puis rapproche les communautés similaires (cosinus)
+/// tout en maintenant une répulsion minimale entre galaxies.
+pub fn semantic_galaxy_centers(centroids: &[SparseVec], radius: f64) -> Vec<DVec3> {
+    let g = centroids.len();
+    let mut pos = fibonacci_sphere(g, radius);
+    if g <= 2 {
+        return pos;
+    }
+    let min_sep = (radius * 2.4 / (g as f64).sqrt()).max(radius * 0.22);
+    for _ in 0..36 {
+        let mut forces = vec![DVec3::ZERO; g];
+        for i in 0..g {
+            for j in (i + 1)..g {
+                let d = pos[j] - pos[i];
+                let dist = d.length().max(1.0);
+                let dir = d / dist;
+                let sim = cosine(&centroids[i], &centroids[j]) as f64;
+                // attraction proportionnelle à la similarité sémantique
+                let attract = sim * 0.04 * dist;
+                // répulsion si trop proches
+                let repel = if dist < min_sep {
+                    (min_sep - dist) * 0.45
+                } else {
+                    0.0
+                };
+                let f = dir * (attract - repel);
+                forces[i] += f;
+                forces[j] -= f;
+            }
+        }
+        for i in 0..g {
+            let p = pos[i] + forces[i];
+            let l = p.length().max(1.0);
+            // projette sur la coquille sphérique (rayon ±12% selon l'équilibre)
+            pos[i] = (p / l) * radius;
+        }
+    }
+    pos
 }
 
 /// Point i/n sur une sphère de Fibonacci (n points).

@@ -37,22 +37,39 @@ pub enum HourStatus {
 }
 
 /// Accès test au statut d'une heure (tests d'intégration idempotence).
+/// Statut d'une heure GH Archive déjà en base (tests d'intégration).
 #[cfg(feature = "integration")]
 pub async fn hour_status_for_test(pool: &PgPool, hour: chrono::DateTime<chrono::Utc>) -> Option<HourStatus> {
-    hour_status(pool, hour).await.expect("lecture ingest_hours")
-}
-
-async fn hour_status(pool: &PgPool, hour: chrono::DateTime<chrono::Utc>) -> Result<Option<HourStatus>> {
     let row = sqlx::query("SELECT status FROM ingest_hours WHERE hour = $1")
         .bind(hour)
         .fetch_optional(pool)
+        .await
+        .expect("lecture ingest_hours");
+    row.map(|r| match r.get::<String, _>("status").as_str() {
+        "complete" => HourStatus::Complete,
+        "unavailable" => HourStatus::Unavailable,
+        "error" => HourStatus::Error,
+        _ => HourStatus::Error,
+    })
+}
+
+async fn hour_needs_import(
+    pool: &PgPool,
+    hour: chrono::DateTime<chrono::Utc>,
+    repair: bool,
+) -> Result<bool> {
+    let row = sqlx::query("SELECT status, repaired FROM ingest_hours WHERE hour = $1")
+        .bind(hour)
+        .fetch_optional(pool)
         .await?;
-    Ok(row.and_then(|r| match r.get::<String, _>("status").as_str() {
-        "complete" => Some(HourStatus::Complete),
-        "unavailable" => Some(HourStatus::Unavailable),
-        "error" => Some(HourStatus::Error),
-        _ => None,
-    }))
+    Ok(match row {
+        None => true,
+        Some(r) => {
+            let status: String = r.get("status");
+            let repaired: bool = r.try_get("repaired").unwrap_or(true);
+            status != "complete" || (repair && !repaired)
+        }
+    })
 }
 
 async fn set_hour_status(
@@ -68,11 +85,11 @@ async fn set_hour_status(
         HourStatus::Error => "error",
     };
     sqlx::query(
-        "INSERT INTO ingest_hours (hour, status, repos, events, imported_at)
-         VALUES ($1, $2, $3, $4, now())
+        "INSERT INTO ingest_hours (hour, status, repos, events, imported_at, repaired)
+         VALUES ($1, $2, $3, $4, now(), TRUE)
          ON CONFLICT (hour) DO UPDATE SET
            status = EXCLUDED.status, repos = EXCLUDED.repos,
-           events = EXCLUDED.events, imported_at = now()",
+           events = EXCLUDED.events, imported_at = now(), repaired = TRUE",
     )
     .bind(hour)
     .bind(label)
@@ -92,6 +109,15 @@ const BATCH: usize = 500;
 /// heure non complête REMPLACE ses agrégats (jamais d'addition). Réexécuter
 /// un import identique ne change donc JAMAIS les totaux.
 pub async fn run_gharchive(pool: &PgPool, from: chrono::NaiveDate, to: chrono::NaiveDate) -> Result<IngestStats> {
+    run_gharchive_with_repair(pool, from, to, false).await
+}
+
+pub async fn run_gharchive_with_repair(
+    pool: &PgPool,
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+    repair: bool,
+) -> Result<IngestStats> {
     let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)).build()?;
     let mut stats = IngestStats { hours: 0, skipped: 0, unavailable: 0, errors: 0, events: 0, repos_touched: 0 };
     for (y, m, d, h) in hours_between(from, to) {
@@ -99,8 +125,8 @@ pub async fn run_gharchive(pool: &PgPool, from: chrono::NaiveDate, to: chrono::N
         let naive = date.and_hms_opt(h, 0, 0).context("heure invalide")?;
         let hour = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc);
 
-        // heure déjà importée complètement → ne rien retélécharger
-        if hour_status(pool, hour).await? == Some(HourStatus::Complete) {
+        // heure déjà importée complètement (et réparée si --repair) → ne rien retélécharger
+        if !hour_needs_import(pool, hour, repair).await? {
             stats.skipped += 1;
             continue;
         }
@@ -690,11 +716,78 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
     // quadratique une seconde fois sur les mêmes données.
     let space = build_feature_space(&features);
     let graph = space.index.knn_graph(8, 0.08);
-    let out = layout_graph(&features, &space, &graph);
+    let mut out = layout_graph(&features, &space, &graph);
 
-    // ---- persistance ----
+    // Préserve la structure spatiale existante SANS la désynchroniser des
+    // centres de galaxies recalculés : les positions ABSOLUES des étoiles ne
+    // peuvent pas être conservées telles quelles alors que `layout_graph`
+    // recalcule les centres (centers sémantiques) — le voile de la galaxie
+    // serait détaché de ses étoiles. On conserve donc :
+    //   - un repo déjà positionné qui RESTE dans la MÊME communauté : sa
+    //     position relative au centre, translatée vers le nouveau centre
+    //     (translation rigide : la structure interne de la galaxie ne bouge
+    //     pas, seule la galaxie entière glisse dans l'univers) ;
+    //   - un repo qui CHANGE de communauté (ou dont la communauté disparaît) :
+    //     sa position FRAÎCHEMENT calculée par le layout (repositionnement
+    //     légitime) ;
+    //   - un nouveau repo (pos IS NULL) : sa position calculée.
+    let old_comm_centers: HashMap<i32, [f64; 3]> = sqlx::query("SELECT id, center FROM communities")
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .filter_map(|r| {
+            let id: i32 = r.get("id");
+            let c: Vec<f64> = r.try_get("center").ok()?;
+            (c.len() == 3).then_some((id, [c[0], c[1], c[2]]))
+        })
+        .collect();
+    let old_repo: HashMap<u64, (i32, [f64; 3])> =
+        sqlx::query("SELECT id, community_id, pos FROM repos WHERE pos IS NOT NULL")
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .filter_map(|r| {
+                let id: i64 = r.get("id");
+                let comm: i32 = r.get("community_id");
+                let p: Vec<f64> = r.try_get("pos").ok()?;
+                (p.len() == 3).then_some((id as u64, (comm, [p[0], p[1], p[2]])))
+            })
+            .collect();
+    let new_centers: HashMap<i32, [f64; 3]> = out
+        .galaxies
+        .iter()
+        .map(|g| (g.id as i32, g.centroid))
+        .collect();
+    let mut preserved = 0usize;
+    for s in &mut out.stars {
+        if let Some((old_comm, old_pos)) = old_repo.get(&s.id) {
+            // même communauté, ancien centre et nouveau centre connus :
+            // translation rigide vers le nouveau centre
+            if *old_comm == s.community as i32 {
+                if let (Some(oc), Some(nc)) =
+                    (old_comm_centers.get(old_comm), new_centers.get(old_comm))
+                {
+                    s.pos = [
+                        old_pos[0] + (nc[0] - oc[0]),
+                        old_pos[1] + (nc[1] - oc[1]),
+                        old_pos[2] + (nc[2] - oc[2]),
+                    ];
+                    preserved += 1;
+                }
+            }
+            // sinon : la position fraîchement calculée par le layout reste
+        }
+    }
+
+    // ---- persistance non destructive ----
     let mut tx = pool.begin().await?;
-    sqlx::query("TRUNCATE communities, clusters, nodes, relations RESTART IDENTITY CASCADE").execute(&mut *tx).await?;
+    // Nettoie uniquement les anciens nœuds d'octree (index dérivé) et les
+    // anciennes relations `similar` — JAMAIS `TRUNCATE`, afin de préserver
+    // les relations factuelles (`fork_of`) et les identités persistantes.
+    sqlx::query("DELETE FROM nodes").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM relations WHERE kind = 'similar'").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM clusters WHERE id >= $1").bind(out.clusters.len() as i32).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM communities WHERE id >= $1").bind(out.galaxies.len() as i32).execute(&mut *tx).await?;
     // galaxies
     for g in &out.galaxies {
         let hex = format!("#{:02x}{:02x}{:02x}", g.color[0], g.color[1], g.color[2]);
@@ -796,6 +889,19 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         qb.push(" ON CONFLICT (a, b) DO UPDATE SET weight = GREATEST(relations.weight, EXCLUDED.weight)");
         qb.build().execute(&mut *tx).await?;
     }
+    // Snapshot versionné du layout
+    sqlx::query(
+        "INSERT INTO layout_snapshots (repo_count, community_count, cluster_count, node_count, relation_count, note)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(out.stars.len() as i32)
+    .bind(out.galaxies.len() as i32)
+    .bind(out.clusters.len() as i32)
+    .bind(nodes.len() as i32)
+    .bind(n_rel as i32)
+    .bind(format!("incremental layout ({preserved} positions preserved, rigid translation)"))
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(LayoutStats {
         repos: out.stars.len(),
