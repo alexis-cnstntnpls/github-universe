@@ -45,7 +45,12 @@ tuile profonde : quelques Ko (ex. 3 185 o pour 12 étoiles + 93 liens + 12 noms)
   `activity_score`, `stars_gained_24h/7d/30d`, `pos double precision[3]` (**persistant**),
   `community_id`, `cluster_id`, `size_log`, `flags`, `fetched_at`, `enriched`.
   Index trigram (`pg_trgm`) sur `name_with_owner` pour la recherche floue.
-- `repo_events_hourly` — agrégats horaires GH Archive (stars/pushes/forks/prs/issues/releases).
+- `repo_events_hourly` — agrégats horaires GH Archive (stars/pushes/commits/forks/prs/issues/releases).
+- `ingest_hours` — suivi des imports GH Archive : une heure au statut `complete` n'est
+  plus retélée ; un ré-import REMPLACE ses agrégats (jamais d'addition) :
+  l'import est idempotent. Statuts : `complete` (importée), `unavailable`
+  (404 : pas encore archivée, retentée au prochain import), `error`
+  (réseau/décompression, retentée au prochain import).
 - `communities` (= galaxies) — `name`, `color`, `center[3]`, `radius`, `shape`, `repo_count`.
 - `clusters` (= amas) — idem + `label`.
 - `relations` — `(a, b, kind, weight)` : similarité TF-IDF (kNN), dépendances, etc.
