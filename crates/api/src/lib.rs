@@ -1,0 +1,677 @@
+//! # gu-api
+//!
+//! API REST d'GitHub Universe (axum + PostgreSQL) :
+//! - `/api/meta`, `/api/stats`, `/api/galaxies` : métadonnées de l'univers ;
+//! - `/api/region?depth=&code=` : tuile binaire GUR1 streamée (étoiles/aggrégats/liens) ;
+//! - `/api/repo/{id}` : fiche détaillée + repos similaires + relations ;
+//! - `/api/search?q=` : recherche floue (pg_trgm) ;
+//! - `/api/fetch?repo=owner/name` : récupération à la demande via l'API GitHub.
+//!
+//! Toutes les données servies proviennent de GitHub (API REST / GH Archive) ;
+//! les champs inconnus sont null, jamais inventés.
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
+use gu_data_model::wire::{RegionTile, WireAgg, WireLink, WireStar};
+use gu_data_model::{
+    language_color, language_id, GlobalStats, LangCount, RepoDetail, RepoRelation, SearchHit,
+    SimilarRepo, UniverseMeta, GalaxyInfo, RelationKind,
+};
+use gu_spatial::NodeCode;
+use serde::Deserialize;
+use sqlx::{PgPool, Row};
+
+pub mod fetch;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub token: Option<String>,
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/api/meta", get(meta))
+        .route("/api/stats", get(stats))
+        .route("/api/galaxies", get(galaxies))
+        .route("/api/languages", get(languages))
+        .route("/api/region", get(region))
+        .route("/api/repo/{id}", get(repo_detail))
+        .route("/api/search", get(search))
+        .route("/api/fetch", get(fetch_repo))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------
+// Constantes de streaming
+// ---------------------------------------------------------------------------
+
+/// Profondeur minimale pour envoyer les étoiles d'un nœud qui a des enfants.
+pub const MIN_STAR_DEPTH: u8 = 3;
+/// Profondeur à partir de laquelle les noms sont inclus.
+pub const NAME_DEPTH: u8 = 3;
+/// Nombre max d'étoiles par tuile.
+pub const MAX_STARS_PER_TILE: usize = 4000;
+/// Nombre max de liens par tuile profonde.
+pub const MAX_LINKS_PER_TILE: usize = 2000;
+/// Nombre d'étoiles échantillonnées dans les tuiles très peuplées : ce nuage de
+/// points (vraies positions de repos) dessine la forme des galaxies lointaines.
+pub const GALAXY_SAMPLE: usize = 320;
+/// Bit de drapeau « étoile échantillonnée » (preview de forme, non cliquable,
+/// s'estompe dès que les tuiles enfants sont chargées).
+pub const FLAG_SAMPLED: u8 = 64;
+
+// ---------------------------------------------------------------------------
+// /api/meta
+// ---------------------------------------------------------------------------
+
+async fn meta(State(st): State<AppState>) -> Result<Json<UniverseMeta>, StatusCode> {
+    let row = sqlx::query(
+        r#"SELECT count(*) AS n, COALESCE(sum(stars),0) AS stars, max(fetched_at) AS fetched
+           FROM repos"#,
+    )
+    .fetch_one(&st.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let n: i64 = row.get("n");
+    let stars: i64 = row.get("stars");
+    let fetched: Option<chrono::DateTime<chrono::Utc>> = row.get("fetched");
+    let g = sqlx::query("SELECT count(*) AS n FROM communities").fetch_one(&st.pool).await.ok();
+    let c = sqlx::query("SELECT count(*) AS n FROM clusters").fetch_one(&st.pool).await.ok();
+    let ev = sqlx::query("SELECT min(hour) AS a, max(hour) AS b, COALESCE(sum(stars+pushes+forks+prs+issues+releases),0) AS n FROM repo_events_hourly")
+        .fetch_one(&st.pool)
+        .await
+        .ok();
+    let (win, evn) = match ev {
+        Some(r) => {
+            let a: Option<chrono::DateTime<chrono::Utc>> = r.get("a");
+            let b: Option<chrono::DateTime<chrono::Utc>> = r.get("b");
+            let n: i64 = r.get("n");
+            (
+                match (a, b) {
+                    (Some(a), Some(b)) => format!("{} .. {} ({} événements)", a.format("%Y-%m-%dT%H:%MZ"), b.format("%Y-%m-%dT%H:%MZ"), n),
+                    _ => "aucun événement ingéré".to_string(),
+                },
+                n as u64,
+            )
+        }
+        None => ("aucun événement ingéré".to_string(), 0),
+    };
+    Ok(Json(UniverseMeta {
+        format_version: 1,
+        generated_at: fetched.map(|f| f.to_rfc3339()).unwrap_or_else(|| "jamais".into()),
+        data_freshness: win.clone(),
+        total_repos: n as u64,
+        total_stars: stars as u64,
+        total_galaxies: g.map(|r| r.get::<i64, _>("n") as u32).unwrap_or(0),
+        total_clusters: c.map(|r| r.get::<i64, _>("n") as u32).unwrap_or(0),
+        events_window: win,
+        source: format!("GitHub REST API + GH Archive ({} événements)", evn),
+        universe_half_extent: gu_spatial::UNIVERSE_HALF_EXTENT,
+        octree_max_depth: gu_spatial::MAX_DEPTH,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// /api/stats
+// ---------------------------------------------------------------------------
+
+async fn stats(State(st): State<AppState>) -> Result<Json<GlobalStats>, StatusCode> {
+    let row = sqlx::query("SELECT count(*) AS n, COALESCE(sum(stars),0) AS stars FROM repos")
+        .fetch_one(&st.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let events: i64 = sqlx::query("SELECT COALESCE(sum(stars+pushes+forks+prs+issues+releases),0) FROM repo_events_hourly")
+        .fetch_one(&st.pool)
+        .await
+        .map(|r| r.get(0))
+        .unwrap_or(0);
+    let langs = sqlx::query(
+        "SELECT language AS language, count(*) AS count, COALESCE(sum(stars),0) AS stars FROM repos WHERE language IS NOT NULL GROUP BY language ORDER BY stars DESC LIMIT 20",
+    )
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let top_languages = langs
+        .iter()
+        .map(|r| LangCount {
+            language: r.get("language"),
+            count: r.get::<i64, _>("count") as u64,
+            stars: r.get::<i64, _>("stars") as u64, // sum(stars) -> INT8
+        })
+        .collect();
+    let growing = sqlx::query(
+        r#"SELECT id, name_with_owner, stars, language, description, pos FROM repos
+           WHERE stars_gained_7d IS NOT NULL AND pos IS NOT NULL
+           ORDER BY stars_gained_7d DESC NULLS LAST LIMIT 10"#,
+    )
+    .fetch_all(&st.pool)
+    .await
+    .unwrap_or_default();
+    let fastest_growing_7d = growing
+        .iter()
+        .map(|r| SearchHit {
+            id: r.get::<i64, _>("id") as u64,
+            name: r.get("name_with_owner"),
+            description: r.get("description"),
+            stars: r.get::<i32, _>("stars") as u64,
+            language: r.get("language"),
+            pos: r.get::<Option<Vec<f64>>, _>("pos").unwrap_or_default().try_into().unwrap_or([0.0; 3]),
+            score: 0.0,
+        })
+        .collect();
+    let active = sqlx::query(
+        r#"SELECT id, name_with_owner, stars, language, description, pos, activity_score FROM repos
+           WHERE activity_score IS NOT NULL AND pos IS NOT NULL
+           ORDER BY activity_score DESC LIMIT 10"#,
+    )
+    .fetch_all(&st.pool)
+    .await
+    .unwrap_or_default();
+    let most_active_24h = active
+        .iter()
+        .map(|r| SearchHit {
+            id: r.get::<i64, _>("id") as u64,
+            name: r.get("name_with_owner"),
+            description: r.get("description"),
+            stars: r.get::<i32, _>("stars") as u64,
+            language: r.get("language"),
+            pos: r.get::<Option<Vec<f64>>, _>("pos").unwrap_or_default().try_into().unwrap_or([0.0; 3]),
+            score: r.get::<Option<f64>, _>("activity_score").unwrap_or(0.0) as f32,
+        })
+        .collect();
+    let gals = galaxies(State(st.clone())).await.ok().map(|j| j.0).unwrap_or_default();
+    Ok(Json(GlobalStats {
+        repos_indexed: row.get::<i64, _>("n") as u64,
+        events_processed: events as u64,
+        stars_total: row.get::<i64, _>("stars") as u64,
+        top_languages,
+        fastest_growing_7d,
+        most_active_24h,
+        newest_galaxies: gals,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// /api/galaxies
+// ---------------------------------------------------------------------------
+
+async fn galaxies(State(st): State<AppState>) -> Result<Json<Vec<GalaxyInfo>>, StatusCode> {
+    let rows = sqlx::query("SELECT id, name, color, center, radius, shape, repo_count FROM communities ORDER BY repo_count DESC")
+        .fetch_all(&st.pool)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let hex: String = r.get("color");
+        let color = [
+            u8::from_str_radix(&hex.get(1..3).unwrap_or("88"), 16).unwrap_or(0x88),
+            u8::from_str_radix(&hex.get(3..5).unwrap_or("88"), 16).unwrap_or(0x88),
+            u8::from_str_radix(&hex.get(5..7).unwrap_or("98"), 16).unwrap_or(0x98),
+        ];
+        let shape = match r.get::<String, _>("shape").as_str() {
+            "spiral" => gu_data_model::GalaxyShape::Spiral,
+            "elliptical" => gu_data_model::GalaxyShape::Elliptical,
+            "irregular" => gu_data_model::GalaxyShape::Irregular,
+            "ring" => gu_data_model::GalaxyShape::Ring,
+            _ => gu_data_model::GalaxyShape::Cloud,
+        };
+        out.push(GalaxyInfo {
+            id: r.get::<i32, _>("id") as u32,
+            label: r.get("name"),
+            keywords: vec![],
+            color,
+            centroid: r.get::<Vec<f64>, _>("center").try_into().unwrap_or([0.0; 3]),
+            radius: r.get("radius"),
+            count: r.get::<i32, _>("repo_count") as u64,
+            shape,
+            activity: 0.0,
+        });
+    }
+    Ok(Json(out))
+}
+
+// ---------------------------------------------------------------------------
+// /api/languages — langages réels observés, avec id stable (FNV) et couleur
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+struct LangInfo {
+    id: u32,
+    name: String,
+    color: [u8; 3],
+    count: i64,
+    stars: i64,
+}
+
+async fn languages(State(st): State<AppState>) -> Result<Json<Vec<LangInfo>>, StatusCode> {
+    let rows = sqlx::query(
+        r#"SELECT language AS name, count(*) AS n, COALESCE(sum(stars),0) AS s
+           FROM repos WHERE language IS NOT NULL AND stars > 0
+           GROUP BY language ORDER BY s DESC, n DESC LIMIT 30"#,
+    )
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|e| {
+        tracing::error!("languages query failed: {e:#}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let out: Vec<LangInfo> = rows
+        .iter()
+        .map(|r| {
+            let name: String = r.get("name");
+            LangInfo {
+                id: language_id(&name) as u32,
+                color: language_color(&name),
+                count: r.get("n"),
+                stars: r.get("s"),
+                name,
+            }
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+// ---------------------------------------------------------------------------
+// /api/region — tuile binaire GUR1
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct RegionQuery {
+    depth: u8,
+    code: u64,
+}
+
+async fn region(State(st): State<AppState>, Query(q): Query<RegionQuery>) -> Response {
+    match build_region(&st.pool, q.depth, q.code).await {
+        Ok(Some(tile)) => {
+            let bytes = tile.encode();
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                bytes,
+            )
+                .into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            tracing::error!("region {} / {}: {e:#}", q.depth, q.code);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// Construit une tuile : aggs[0] = le nœud lui-même, puis ses 8 enfants ;
+/// étoiles si le nœud est assez profond et peu peuplé ; liens en profondeur.
+pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<RegionTile>, sqlx::Error> {
+    let node = sqlx::query(
+        "SELECT code, depth, anchor, half_size, count, centroid FROM nodes WHERE code = $1 AND depth = $2",
+    )
+    .bind(code as i64)
+    .bind(depth as i16)
+    .fetch_optional(pool)
+    .await?;
+    let Some(node) = node else { return Ok(None) };
+    let anchor: Vec<f64> = node.get("anchor");
+    let anchor = [anchor[0], anchor[1], anchor[2]];
+    let half: f64 = node.get("half_size");
+    let count: i32 = node.get("count");
+    let centroid: Vec<f64> = node.get("centroid");
+
+    // aggs[0] = soi-même
+    let mut aggs = vec![WireAgg {
+        code,
+        count: count as u32,
+        centroid: [
+            (centroid[0] - anchor[0]) as f32,
+            (centroid[1] - anchor[1]) as f32,
+            (centroid[2] - anchor[2]) as f32,
+        ],
+        size: (half * 2.0) as f32,
+        color: 0x8899bbff,
+        activity: 0.0,
+        flags: 0,
+        _pad: [0; 3],
+    }];
+    // enfants (depth+1, code >> 3 == code)
+    let children = sqlx::query(
+        "SELECT code, count, centroid, activity FROM nodes WHERE depth = $1 AND (code >> 3) = $2 ORDER BY count DESC LIMIT 8",
+    )
+    .bind((depth + 1) as i16)
+    .bind(code as i64)
+    .fetch_all(pool)
+    .await?;
+    for c in children {
+        let ccode: i64 = c.get("code");
+        let ccount: i32 = c.get("count");
+        let ccent: Vec<f64> = c.get("centroid");
+        let cact: Option<f32> = c.get("activity");
+        aggs.push(WireAgg {
+            code: ccode as u64,
+            count: ccount as u32,
+            centroid: [
+                (ccent[0] - anchor[0]) as f32,
+                (ccent[1] - anchor[1]) as f32,
+                (ccent[2] - anchor[2]) as f32,
+            ],
+            size: (half) as f32, // demi-taille du parent ≈ taille du nœud enfant
+            color: 0x8899bbff,
+            activity: cact.unwrap_or(0.0),
+            flags: 0,
+            _pad: [0; 3],
+        });
+    }
+
+    // étoiles du nœud : exhaustives si feuille/assez profond et peu peuplé,
+    // sinon ÉCHANTILLON en stride sur id (déterministe, spatialement réparti)
+    // pour que les galaxies lointaines montrent leur vraie forme (nuage de points).
+    let mut stars: Vec<WireStar> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    let is_leaf = aggs.len() <= 1; // seul l'agg "self" -> pas d'enfants
+    let full_stars = count as usize <= MAX_STARS_PER_TILE && (is_leaf || depth >= MIN_STAR_DEPTH);
+    let sampled = !full_stars;
+    let stride = if sampled { (count as usize / GALAXY_SAMPLE).max(1) } else { 1 };
+    let limit = if sampled { GALAXY_SAMPLE } else { MAX_STARS_PER_TILE };
+    if count > 0 {
+        let rows = sqlx::query(
+            r#"SELECT id, name_with_owner, pos, size_log, flags, language, stars, activity_score,
+                      COALESCE(stars_gained_7d,0) AS g7
+               FROM repos
+               WHERE pos IS NOT NULL
+                 AND pos[1] >= $1 AND pos[1] <= $2
+                 AND pos[2] >= $3 AND pos[2] <= $4
+                 AND pos[3] >= $5 AND pos[3] <= $6
+                 AND (id % $8) = 0
+               ORDER BY stars DESC
+               LIMIT $7"#,
+        )
+        .bind(anchor[0] - half)
+        .bind(anchor[0] + half)
+        .bind(anchor[1] - half)
+        .bind(anchor[1] + half)
+        .bind(anchor[2] - half)
+        .bind(anchor[2] + half)
+        .bind(limit as i64)
+        .bind(stride as i64)
+        .fetch_all(pool)
+        .await?;
+        let with_names = !sampled && depth >= NAME_DEPTH;
+        for r in &rows {
+                let id: i64 = r.get("id");
+                let name: String = r.get("name_with_owner");
+                let pos: Vec<f64> = r.get("pos");
+                let size_log: Option<f32> = r.get("size_log");
+                let flags: i16 = r.get("flags");
+                let lang: Option<String> = r.get("language");
+                let stars_n: i32 = r.get("stars");
+                let act: Option<f64> = r.get("activity_score");
+                let g7: i32 = r.get("g7");
+                let growth = if stars_n > 0 && g7 > 0 {
+                    ((g7 as f64 / (stars_n as f64 + 1.0)) * 20.0).ln().max(0.0).min(6.0) as f32
+                } else {
+                    0.0
+                };
+                let activity = act.unwrap_or(0.0) as f32;
+                let c = lang.as_deref().map(language_color).unwrap_or([0x8a, 0x8f, 0x98]);
+                let mut ws = WireStar {
+                    id: id as u64,
+                    pos: [
+                        (pos[0] - anchor[0]) as f32,
+                        (pos[1] - anchor[1]) as f32,
+                        (pos[2] - anchor[2]) as f32,
+                    ],
+                    size: size_log.unwrap_or(1.0),
+                    color: u32::from_le_bytes([c[0], c[1], c[2], 255]),
+                    pulse: activity * std::f32::consts::TAU,
+                    intensity: (0.15 + growth * 0.16).min(1.2),
+                    lang: lang.as_deref().map(language_id).unwrap_or(0),
+                    stars_log: ((stars_n as f64 + 1.0).log10() * 100.0) as u16,
+                    flags: flags as u8 | if sampled { FLAG_SAMPLED } else { 0 },
+                    _pad: [0; 7],
+                };
+                if with_names {
+                    names.push(name);
+                }
+                stars.push(ws);
+                let _ = &mut ws;
+            }
+        }
+
+    // liens entre étoiles du nœud (tuiles profondes)
+    let mut links: Vec<WireLink> = Vec::new();
+    if depth >= NAME_DEPTH && !stars.is_empty() {
+        let ids: Vec<i64> = stars.iter().map(|s| s.id as i64).collect();
+        let rows = sqlx::query(
+            "SELECT a, b, kind, weight FROM relations WHERE a = ANY($1) ORDER BY weight DESC LIMIT $2",
+        )
+        .bind(&ids)
+        .bind(MAX_LINKS_PER_TILE as i64)
+        .fetch_all(pool)
+        .await?;
+        for r in rows {
+            links.push(WireLink {
+                a: r.get::<i64, _>("a") as u64,
+                b: r.get::<i64, _>("b") as u64,
+                weight: r.get("weight"),
+                _pad: [0; 4],
+            });
+        }
+    }
+
+    // Alignement halo ↔ nuage visible : quand les étoiles sont un
+    // ÉCHANTILLON du nœud (vues galaxie), recentre l'agrégat self sur le
+    // centroïde de l'échantillon — le halo est alors exactement sur le
+    // nuage de points affiché (sinon il reste au centroïde des 5 000 repos
+    // invisibles du nœud et paraît décalé).
+    if sampled && !stars.is_empty() {
+        let mut sum = [0f64; 3];
+        for st in &stars {
+            sum[0] += st.pos[0] as f64;
+            sum[1] += st.pos[1] as f64;
+            sum[2] += st.pos[2] as f64;
+        }
+        let k = stars.len() as f64;
+        aggs[0].centroid = [(sum[0] / k) as f32, (sum[1] / k) as f32, (sum[2] / k) as f32];
+    }
+
+    Ok(Some(RegionTile {
+        depth,
+        node_code: code,
+        anchor,
+        stars,
+        aggs,
+        links,
+        names,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// /api/repo/{id}
+// ---------------------------------------------------------------------------
+
+async fn repo_detail(State(st): State<AppState>, Path(id): Path<u64>) -> Result<Json<RepoDetail>, StatusCode> {
+    let r = sqlx::query(
+        r#"SELECT id, name_with_owner, owner, owner_avatar, description, language, stars, forks, open_issues,
+                  watchers, created_at, last_push_at, gh_updated_at, topics, homepage, license, activity_score,
+                  stars_gained_24h, stars_gained_7d, stars_gained_30d, pos, community_id, cluster_id,
+                  readme_excerpt, html_url
+           FROM repos WHERE id = $1"#,
+    )
+    .bind(id as i64)
+    .fetch_optional(&st.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    let topics: serde_json::Value = r.get("topics");
+    let topics: Vec<String> = serde_json::from_value(topics).unwrap_or_default();
+    let pos: Option<Vec<f64>> = r.get("pos");
+    let pos = pos.and_then(|p| p.try_into().ok()).unwrap_or([0.0; 3]);
+    let lang: Option<String> = r.get("language");
+    let lang_color = lang.as_deref().map(language_color);
+    let _ = lang_color;
+
+    // similaires (relations 'similar' + forks)
+    let sim_rows = sqlx::query(
+        r#"SELECT r2.id, r2.name_with_owner, r2.stars, r2.language, rel.weight, r2.pos
+           FROM relations rel JOIN repos r2 ON r2.id = CASE WHEN rel.a = $1 THEN rel.b ELSE rel.a END
+           WHERE (rel.a = $1 OR rel.b = $1) AND rel.kind = 'similar' AND r2.pos IS NOT NULL
+           ORDER BY rel.weight DESC LIMIT 12"#,
+    )
+    .bind(id as i64)
+    .fetch_all(&st.pool)
+    .await
+    .unwrap_or_default();
+    let similar = sim_rows
+        .iter()
+        .map(|s| SimilarRepo {
+            id: s.get::<i64, _>("id") as u64,
+            name: s.get("name_with_owner"),
+            stars: s.get::<i32, _>("stars") as u64,
+            language: s.get("language"),
+            score: s.get("weight"),
+            pos: s.get::<Option<Vec<f64>>, _>("pos").and_then(|p| p.try_into().ok()).unwrap_or([0.0; 3]),
+        })
+        .collect();
+    let rel_rows = sqlx::query(
+        r#"SELECT r2.id, r2.name_with_owner, rel.kind, rel.weight, r2.pos
+           FROM relations rel JOIN repos r2 ON r2.id = CASE WHEN rel.a = $1 THEN rel.b ELSE rel.a END
+           WHERE (rel.a = $1 OR rel.b = $1) AND rel.kind <> 'similar' AND r2.pos IS NOT NULL
+           ORDER BY rel.weight DESC LIMIT 24"#,
+    )
+    .bind(id as i64)
+    .fetch_all(&st.pool)
+    .await
+    .unwrap_or_default();
+    let kind_of = |k: &str| match k {
+        "fork_of" => RelationKind::ForkOf,
+        "depends_on" => RelationKind::Dependency,
+        "same_owner" => RelationKind::SameOwner,
+        "common_contributors" => RelationKind::ContributorOverlap,
+        _ => RelationKind::Similar,
+    };
+    let relations = rel_rows
+        .iter()
+        .map(|s| RepoRelation {
+            id: s.get::<i64, _>("id") as u64,
+            name: s.get("name_with_owner"),
+            kind: kind_of(s.get::<&str, _>("kind")),
+            weight: s.get("weight"),
+            pos: s.get::<Option<Vec<f64>>, _>("pos").and_then(|p| p.try_into().ok()).unwrap_or([0.0; 3]),
+        })
+        .collect();
+
+    Ok(Json(RepoDetail {
+        id: id,
+        name: r.get("name_with_owner"),
+        description: r.get("description"),
+        owner: r.get("owner"),
+        owner_avatar: r.get("owner_avatar"),
+        language: lang.clone(),
+        stars: r.get::<i32, _>("stars") as u64,
+        forks: r.get::<i32, _>("forks") as u32,
+        open_issues: r.get::<i32, _>("open_issues") as u32,
+        watchers: r.get::<i32, _>("watchers") as u32,
+        created_at: r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("created_at").map(|d| d.to_rfc3339()),
+        last_push_at: r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_push_at").map(|d| d.to_rfc3339()),
+        updated_at: r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("gh_updated_at").map(|d| d.to_rfc3339()),
+        topics,
+        homepage: r.get("homepage"),
+        license: r.get("license"),
+        growth_24h: r.get::<Option<i32>, _>("stars_gained_24h").map(|v| v as i64),
+        growth_7d: r.get::<Option<i32>, _>("stars_gained_7d").map(|v| v as i64),
+        growth_30d: r.get::<Option<i32>, _>("stars_gained_30d").map(|v| v as i64),
+        activity_score: r.get::<Option<f64>, _>("activity_score").map(|v| v as f32),
+        pos,
+        community: r.get::<Option<i32>, _>("community_id").map(|v| v as u32),
+        cluster: r.get::<Option<i32>, _>("cluster_id").map(|v| v as u32),
+        similar,
+        relations,
+        readme_excerpt: r.get("readme_excerpt"),
+        html_url: r.get("html_url"),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// /api/search
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: String,
+    #[serde(default = "default_limit")]
+    limit: u32,
+}
+fn default_limit() -> u32 {
+    12
+}
+
+async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let pattern = format!("%{}%", q.q.trim());
+    let rows = sqlx::query(
+        r#"SELECT * FROM (
+               SELECT id, name_with_owner, description, language, stars, pos,
+                      similarity(name_with_owner, $1) AS sim
+               FROM repos
+               WHERE name_with_owner ILIKE $2 OR name_with_owner % $1
+           ) t
+           ORDER BY (sim * 0.55 + LEAST(LN(stars + 1) / LN(10000000.0), 1.0) * 0.45) DESC
+           LIMIT $3"#,
+    )
+    .bind(&q.q.trim())
+    .bind(&pattern)
+    .bind(q.limit.min(50) as i64)
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|e| {
+        tracing::error!("search query failed: {e:#}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    })?;
+    let hits: Vec<SearchHit> = rows
+        .iter()
+        .map(|r| SearchHit {
+            id: r.get::<i64, _>("id") as u64,
+            name: r.get("name_with_owner"),
+            description: r.get("description"),
+            stars: r.get::<i32, _>("stars") as u64,
+            language: r.get("language"),
+            pos: r.get::<Option<Vec<f64>>, _>("pos").and_then(|p| p.try_into().ok()).unwrap_or([0.0; 3]),
+            score: r.get::<Option<f32>, _>("sim").unwrap_or(0.0),
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "hits": hits })))
+}
+
+// ---------------------------------------------------------------------------
+// /api/fetch — récupération à la demande
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct FetchQuery {
+    repo: String,
+}
+
+async fn fetch_repo(State(st): State<AppState>, Query(q): Query<FetchQuery>) -> Result<Json<serde_json::Value>, StatusCode> {
+    match fetch::fetch_on_demand(&st.pool, &q.repo, st.token.clone()).await {
+        Ok(Some(hit)) => Ok(Json(serde_json::json!({
+            "hit": SearchHit {
+                id: hit.id,
+                name: hit.full_name.clone(),
+                description: hit.description.clone(),
+                stars: hit.stars,
+                language: hit.language.clone(),
+                pos: [0.0; 3],
+                score: 1.0,
+            }
+        }))),
+        Ok(None) => Ok(Json(serde_json::json!({ "hit": null }))),
+        Err(e) => {
+            tracing::error!("fetch {}: {e:#}", q.repo);
+            Err(StatusCode::BAD_GATEWAY)
+        }
+    }
+}

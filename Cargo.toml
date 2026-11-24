@@ -1,0 +1,73 @@
+# GitHub Universe — monorepo workspace
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# gu-wasm-app ne compile que pour wasm32 (bindings navigateur) : exclu des builds host par défaut.
+default-members = [
+  "crates/data-model", "crates/spatial", "crates/camera", "crates/universe",
+  "crates/renderer", "crates/engine", "crates/github-ingest", "crates/api",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/alexis/github-universe"
+
+[workspace.dependencies]
+# --- crates internes ---
+gu-data-model = { path = "crates/data-model" }
+gu-spatial = { path = "crates/spatial" }
+gu-camera = { path = "crates/camera" }
+gu-universe = { path = "crates/universe" }
+gu-engine = { path = "crates/engine" }
+gu-renderer = { path = "crates/renderer" }
+# --- moteur / maths ---
+wgpu = "30.0.2"
+naga = { version = "30.0.2", default-features = false, features = ["wgsl-in"] }
+glam = { version = "0.34", features = ["serde", "bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+thiserror = "2"
+rayon = "1.11"
+rand = "0.10"
+# --- serialisation / data ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+# --- async / reseau / backend ---
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "webpki-roots", "json", "stream", "gzip"] }
+flate2 = "1"
+axum = "0.8"
+tower = "0.5"
+tower-http = { version = "0.7", features = ["fs", "cors", "compression-gzip", "trace"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "chrono", "json", "migrate", "macros"] }
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+anyhow = "1"
+# --- wasm ---
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = "0.3"
+console_error_panic_hook = "0.1"
+serde-wasm-bindgen = "0.6"
+web-time = "1"
+pollster = "0.4"
+# --- tests / benches ---
+criterion = { version = "0.8", features = ["html_reports"] }
+proptest = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
+
+[profile.wasm-release]
+inherits = "release"
+lto = true
+codegen-units = 1
+opt-level = 3
+panic = "abort"

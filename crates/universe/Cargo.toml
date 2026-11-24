@@ -1,0 +1,25 @@
+[package]
+name = "gu-universe"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Construction de l'univers: similarité, clustering, détection de communautés, layout 3D déterministe"
+
+[dependencies]
+glam.workspace = true
+gu-data-model.workspace = true
+gu-spatial.workspace = true
+rand.workspace = true
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+rand.workspace = true
+glam.workspace = true
+
+[[bench]]
+name = "universe"
+harness = false

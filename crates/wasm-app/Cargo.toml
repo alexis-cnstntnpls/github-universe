@@ -1,0 +1,33 @@
+[package]
+name = "gu-wasm-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Surface wasm-bindgen exposée au navigateur (API du moteur GitHub Universe)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+  "Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement",
+  "Navigator", "Performance", "Event", "EventTarget", "MouseEvent",
+  "WheelEvent", "KeyboardEvent", "DomRect", "DomTokenList", "Location",
+  "Screen",
+] }
+console_error_panic_hook.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde-wasm-bindgen.workspace = true
+glam.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+gu-engine.workspace = true
+gu-renderer.workspace = true
+gu-camera.workspace = true
+gu-spatial.workspace = true
+gu-data-model.workspace = true
+web-time.workspace = true
