@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import { gu } from '../gu';
-import type { GalaxyInfo, SearchHit, Stats } from '../types';
+import type { GalaxyInfo, NavEntry, SearchHit, Stats } from '../types';
 
 interface Props {
   stats: Stats | null;
@@ -16,6 +16,9 @@ interface Props {
   onToggleSettings: () => void;
   onHome: () => void;
   onGalaxyPick: (id: number) => void;
+  /** Historique de navigation : bouton « retour » rejoue la destination précédente. */
+  navHistory: NavEntry[];
+  onBack: () => void;
 }
 
 const HISTORY_KEY = 'gu-search-history';
@@ -77,7 +80,7 @@ function Icon({ kind, className }: { kind: string; className?: string }) {
 
 export default function Topbar({
   stats, galaxies, mode, showGalaxies, showSettings, galaxyLabel, repoName,
-  onToggleMode, onToggleGalaxies, onToggleSettings, onHome, onGalaxyPick,
+  onToggleMode, onToggleGalaxies, onToggleSettings, onHome, onGalaxyPick, navHistory, onBack,
 }: Props) {
   const [q, setQ] = useState('');
   const [open, setOpen] = useState(false);
@@ -139,6 +142,13 @@ export default function Topbar({
 
   const breadcrumb = (
     <nav className="breadcrumb" aria-label="Fil d'Ariane">
+      <button
+        className="crumb back"
+        onClick={onBack}
+        disabled={navHistory.length < 2}
+        title={navHistory.length >= 2 ? `Retour : ${navHistory[navHistory.length - 2].label}` : 'Historique vide'}
+        aria-label="Retour à la destination précédente"
+      >‹</button>
       <button className="crumb" onClick={onHome}>Univers</button>
       {galaxyLabel && (
         <>

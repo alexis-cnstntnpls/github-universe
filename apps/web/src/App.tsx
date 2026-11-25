@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { gu } from './gu';
 import { api } from './api';
-import type { GlobalStats, GpuInfo, LabelHit, PickHit, Stats, UniverseMeta } from './types';
+import type { GlobalStats, GpuInfo, LabelHit, NavEntry, PickHit, Stats, UniverseMeta } from './types';
 import Home from './ui/Home';
 import Hud from './ui/Hud';
 import RepoPanel from './ui/RepoPanel';
@@ -22,6 +22,50 @@ export default function App() {
   const [hover, setHover] = useState<{ hit: PickHit | null; x: number; y: number }>({ hit: null, x: 0, y: 0 });
   const [selectedRepo, setSelectedRepo] = useState<string | number | null>(null);
   const [selectedGalaxy, setSelectedGalaxy] = useState<number | null>(null);
+  // Historique de navigation : pile des destinations visitées (la dernière =
+  // courante). Le bouton « ‹ » du fil d'Ariane rejoue la précédente.
+  const [navHistory, setNavHistory] = useState<NavEntry[]>([{ kind: 'universe', label: 'Univers' }]);
+  const replayingRef = useRef(false);
+  const pushNav = useCallback((e: NavEntry) => {
+    if (replayingRef.current) return;
+    setNavHistory((h) => [...h.slice(-49), e]);
+  }, []);
+  const replayNav = useCallback((e: NavEntry) => {
+    replayingRef.current = true;
+    try {
+      if (e.kind === 'universe') {
+        gu.returnToUniverse();
+        setSelectedGalaxy(null);
+        setSelectedRepo(null);
+      } else if (e.kind === 'galaxy' && e.id != null) {
+        gu.flyToGalaxyById(Number(e.id));
+        setSelectedRepo(null);
+        setSelectedGalaxy(Number(e.id));
+      } else if (e.kind === 'repo' && e.id != null) {
+        void gu.navigateRepo(e.id);
+      }
+    } finally {
+      setTimeout(() => { replayingRef.current = false; }, 300);
+    }
+  }, []);
+  const goBack = useCallback(() => {
+    setNavHistory((h) => {
+      if (h.length < 2) return h;
+      const prev = h[h.length - 2];
+      replayNav(prev);
+      return h.slice(0, -1);
+    });
+  }, [replayNav]);
+  // Chaque navigation vers un repository (peu importe le chemin : clic 3D,
+  // label, palette, projet similaire, planète) est enregistrée UNE fois ici.
+  useEffect(() => {
+    return gu.onRepoNavigation((id) => {
+      pushNav({ kind: 'repo', id, label: `repo #${String(id)}` });
+      void api.repo(id).then((d) => {
+        if (d) setNavHistory((h) => h.map((e) => (e.kind === 'repo' && String(e.id) === String(id) ? { ...e, label: d.name } : e)));
+      });
+    });
+  }, [pushNav]);
   const [error, setError] = useState<string | null>(null);
   const [deviceLost, setDeviceLost] = useState<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -763,6 +807,25 @@ export default function App() {
               }
             }
           }
+
+          // 9. BOUTON « ‹ » RETOUR (historique de navigation) : présent, actif,
+          //    et au clic on revient à la destination précédente.
+          const backBtn = document.querySelector('.breadcrumb .crumb.back') as HTMLButtonElement | null;
+          interact.backBtn = {
+            present: !!backBtn,
+            disabled: backBtn?.disabled ?? null,
+            title: backBtn?.title ?? null,
+          };
+          if (backBtn && !backBtn.disabled) {
+            const before = gu.navigation();
+            backBtn.click();
+            await sleep(1500);
+            const after = gu.navigation();
+            interact.backClick = {
+              changed: (before?.sel_kind ?? -9) !== (after?.sel_kind ?? -8) || String(before?.focus_id) !== String(after?.focus_id) || String(before?.sel_id) !== String(after?.sel_id),
+              after: { selKind: after?.sel_kind ?? -1, selId: String(after?.sel_id ?? ''), focusId: after?.focus_id ?? null },
+            };
+          }
         }
 
         await new Promise((r) => setTimeout(r, 6000)); // laisse la RAF tourner + streamer
@@ -880,6 +943,7 @@ export default function App() {
           gu.flyToGalaxy(Number(g.id), g.pos[0], g.pos[1], g.pos[2], g.radius);
           setSelectedRepo(null);
           setSelectedGalaxy(Number(g.id));
+          pushNav({ kind: 'galaxy', id: Number(g.id), label: g.name || `Galaxie #${g.id}` });
         } else if (hit) {
           // ÉTOILE ou PLANÈTE (kinds 0 et 2) : les deux ciblent un repo —
           // une planète voyage vers l'étoile canonique du repo lié.
@@ -1012,6 +1076,7 @@ export default function App() {
             gu.flyToGalaxyById(Number(l.id));
             setSelectedRepo(null);
             setSelectedGalaxy(Number(l.id));
+            pushNav({ kind: 'galaxy', id: Number(l.id), label: l.name });
           } else {
             void gu.navigateRepo(l.id);
           }
@@ -1036,7 +1101,10 @@ export default function App() {
           gu.returnToUniverse();
           setSelectedGalaxy(null);
           setSelectedRepo(null);
+          pushNav({ kind: 'universe', label: 'Univers' });
         }}
+        navHistory={navHistory}
+        onBack={goBack}
       />
       {hover.hit && (
         <div

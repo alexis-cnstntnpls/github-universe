@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import { gu } from '../gu';
-import type { GalaxyInfo, LangInfo, Stats, UniverseMeta } from '../types';
+import type { GalaxyInfo, LangInfo, NavEntry, Stats, UniverseMeta } from '../types';
 import Topbar from './Topbar';
 
 interface Props {
@@ -15,12 +15,14 @@ interface Props {
   /** Clic sur une galaxie de la liste : ouvre sa vue isolée + sa fiche. */
   onGalaxyPick: (id: number) => void;
   onHome: () => void;
+  navHistory: NavEntry[];
+  onBack: () => void;
 }
 
 const QUALITY_NAMES = ['Basse', 'Moyenne', 'Haute', 'Ultra'];
 const DEV_KEY = 'gu-dev-mode';
 
-export default function Hud({ stats, meta, deviceLost, error, selectedGalaxyId, repoName, onGalaxyPick, onHome }: Props) {
+export default function Hud({ stats, meta, deviceLost, error, selectedGalaxyId, repoName, onGalaxyPick, onHome, navHistory, onBack }: Props) {
   const [mode, setMode] = useState<'atlas' | 'free'>('atlas');
   const [galaxies, setGalaxies] = useState<GalaxyInfo[]>([]);
   const [showGalaxies, setShowGalaxies] = useState(false);
@@ -92,6 +94,8 @@ export default function Hud({ stats, meta, deviceLost, error, selectedGalaxyId, 
         onToggleSettings={() => setShowSettings(!showSettings)}
         onHome={onHome}
         onGalaxyPick={onGalaxyPick}
+        navHistory={navHistory}
+        onBack={onBack}
       />
 
       {showGalaxies && (

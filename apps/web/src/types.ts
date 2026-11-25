@@ -197,6 +197,13 @@ export interface SimilarRepo {
   pos: [number, number, number];
 }
 
+/** Entrée de l'historique de navigation (pile des destinations visitées). */
+export interface NavEntry {
+  kind: 'universe' | 'galaxy' | 'repo';
+  id?: number | string;
+  label: string;
+}
+
 export interface RepoRelation {
   id: number | string;
   name: string;
