@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/languages", get(languages))
         .route("/api/region", get(region))
         .route("/api/repo/{id}", get(repo_detail))
+        .route("/api/repo/{id}/history", get(repo_history))
         .route("/api/search", get(search))
         .route("/api/galaxy/{id}", get(galaxy_detail))
         .route("/api/fetch", get(fetch_repo))
@@ -978,6 +979,36 @@ async fn repo_detail(State(st): State<AppState>, Path(id): Path<u64>) -> Result<
         readme_excerpt: r.get("readme_excerpt"),
         html_url: r.get("html_url"),
     }))
+}
+
+/// Historique RÉEL des compteurs GitHub (snapshots horaires observés via
+/// l'API REST pendant l'enrichissement) : jamais interpolé ni inventé.
+/// Un repo sans snapshot renvoie une liste vide (le front affiche
+/// « historique indisponible », pas un graphique plat à zéro).
+#[derive(serde::Serialize)]
+struct SnapPoint {
+    at: String,
+    stars: i64,
+    forks: i64,
+}
+
+async fn repo_history(State(st): State<AppState>, Path(id): Path<u64>) -> Result<Json<Vec<SnapPoint>>, StatusCode> {
+    let rows = sqlx::query(
+        "SELECT observed_at, stars, forks FROM repo_snapshots WHERE repo_id = $1 ORDER BY observed_at ASC LIMIT 720",
+    )
+    .bind(id as i64)
+    .fetch_all(&st.pool)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        rows.iter()
+            .map(|r| SnapPoint {
+                at: r.get::<chrono::DateTime<chrono::Utc>, _>("observed_at").to_rfc3339(),
+                stars: r.get::<i32, _>("stars") as i64,
+                forks: r.get::<i32, _>("forks") as i64,
+            })
+            .collect(),
+    ))
 }
 
 // ---------------------------------------------------------------------------

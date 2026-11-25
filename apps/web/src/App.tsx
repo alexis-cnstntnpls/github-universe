@@ -696,13 +696,72 @@ export default function App() {
           window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyK', key: 'k', ctrlKey: true, bubbles: true }));
           await sleep(300);
           interact.ctrlKFocus = document.activeElement === document.querySelector('.searchwrap input');
-          const labelBtn = document.querySelector('.labels .label.clickable') as HTMLElement | null;
+          // cherche un label de REPOSITORY (pas galaxie), avec retry : les
+          // labels de repos streamés apparaissent après le retour à l'univers
+          let labelBtn: HTMLElement | null = null;
+          for (let attempt = 0; attempt < 6 && !labelBtn; attempt++) {
+            labelBtn = ([...document.querySelectorAll('.labels .label.clickable')].find(
+              (el) => !el.classList.contains('galaxy-label'),
+            ) ?? null) as HTMLElement | null;
+            if (!labelBtn) await sleep(500);
+          }
+          labelBtn ??= document.querySelector('.labels .label.clickable') as HTMLElement | null;
           if (labelBtn) {
             const kind = labelBtn.classList.contains('galaxy-label') ? 1 : 0;
             labelBtn.click();
-            await sleep(900);
+            await sleep(1600); // voyage + ouverture de la fiche
             const navL = gu.navigation();
             interact.labelClick = { kind, selKind: navL?.sel_kind ?? -1, focusId: navL?.focus_id ?? null };
+            // 7. ONGLETS DE LA FICHE REPO (si le label cliqué était un repo)
+            if (navL?.sel_kind === 3) {
+              await sleep(800); // laisse la fiche charger ses métadonnées
+              const tabs = [...document.querySelectorAll('.tabs .tab')].map((b) => (b.textContent ?? '').trim());
+              interact.repoTabs = { present: tabs.length > 0, tabs };
+              const actTab = [...document.querySelectorAll('.tabs .tab')].find((b) => /Activité/.test(b.textContent ?? '')) as HTMLElement | undefined;
+              actTab?.click();
+              await sleep(500);
+              interact.activityTab = {
+                sparkline: !!document.querySelector('.spark'),
+                histIndisponible: (document.querySelector('.repo-body')?.textContent ?? '').includes('Historique indisponible'),
+                netGrowthShown: (document.querySelector('.repo-body')?.textContent ?? '').includes('Croissance nette'),
+              };
+              const relTab = [...document.querySelectorAll('.tabs .tab')].find((b) => /Relations/.test(b.textContent ?? '')) as HTMLElement | undefined;
+              relTab?.click();
+              await sleep(400);
+              interact.relationsTab = { items: document.querySelectorAll('.similar-item').length };
+            }
+          }
+
+          // 8. PALETTE Ctrl+K → taper → clic résultat → fiche repo → onglets
+          const input = document.querySelector('.searchwrap input') as HTMLInputElement | null;
+          if (input) {
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+            input.focus();
+            setter.call(input, 'react');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            await sleep(1200); // debounce + requête API
+            const hit = document.querySelector('.palette .hit') as HTMLElement | null;
+            interact.paletteHit = hit ? (hit.querySelector('.hit-name')?.textContent ?? '').trim() : null;
+            if (hit) {
+              hit.click(); // navigateRepo réel via l'UI
+              await sleep(6000); // voyage + fiche
+              const tabs = [...document.querySelectorAll('.tabs .tab')].map((b) => (b.textContent ?? '').trim());
+              interact.repoTabs = { present: tabs.length > 0, tabs, panelOpen: !!document.querySelector('.panel.repo') };
+              if (tabs.length) {
+                const actTab = [...document.querySelectorAll('.tabs .tab')].find((b) => /Activité/.test(b.textContent ?? '')) as HTMLElement | undefined;
+                actTab?.click();
+                await sleep(600);
+                interact.activityTab = {
+                  sparkline: !!document.querySelector('.spark'),
+                  histIndisponible: (document.querySelector('.repo-body')?.textContent ?? '').includes('Historique indisponible'),
+                  hasGrowth: (document.querySelector('.repo-body')?.textContent ?? '').includes('Croissance nette'),
+                };
+                const relTab = [...document.querySelectorAll('.tabs .tab')].find((b) => /Relations/.test(b.textContent ?? '')) as HTMLElement | undefined;
+                relTab?.click();
+                await sleep(400);
+                interact.relationsTab = { items: document.querySelectorAll('.similar-item').length };
+              }
+            }
           }
         }
 

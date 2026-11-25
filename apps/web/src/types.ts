@@ -205,6 +205,13 @@ export interface RepoRelation {
   pos: [number, number, number];
 }
 
+/** Point d'historique RÉEL d'un compteur GitHub (snapshot observé, jamais interpolé). */
+export interface SnapPoint {
+  at: string;
+  stars: number;
+  forks: number;
+}
+
 export interface RepoDetail {
   id: number | string;
   name: string;
