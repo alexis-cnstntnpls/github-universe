@@ -70,6 +70,8 @@ export default function App() {
   const [deviceLost, setDeviceLost] = useState<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const dragRef = useRef<{ x: number; y: number; button: number; moved: boolean } | null>(null);
+  /** id de communauté → nom lisible de la galaxie (fil d'Ariane / labels). */
+  const galaxyNamesRef = useRef<Map<number, string>>(new Map());
 
   // ---- mode autotest headless (E2E) ----
   useEffect(() => {
@@ -631,6 +633,7 @@ export default function App() {
         setMeta(m);
         gu.ingestMetaSafe({ meta: m, galaxies: g ?? [] });
       }
+      galaxyNamesRef.current = new Map((g ?? []).map((x: any) => [Number(x.id), String(x.label)]));
       gu.start();
     } catch (e) {
       setError(String(e));
@@ -722,6 +725,66 @@ export default function App() {
             interact.focusClearedAfterUniverse = (gu.navigation()?.focus_id ?? null) === null;
           }
 
+          // 4bis. RÈGLE PRODUIT : en vue GLOBALE, cliquer une ÉTOILE de repo
+          //       ouvre SA GALAXIE (pas le repo) — le SURVOL au même endroit
+          //       reste le repo.
+          //       Pas de label fiable à cette échelle (seuil sprite 7px) :
+          //       balayage hover réel (le picking a un rayon de 16px, lui),
+          //       clic canvas réel, vérification EXACTE par l'API
+          //       (community du repo == focus_id de la navigation).
+          for (let t = 0; t < 20 && gu.navigation()?.traveling; t++) await sleep(500);
+          let star: { x: number; y: number; id: number; name: string } | null = null;
+          for (let gx = 0.06; gx <= 0.96 && !star; gx += 0.075) {
+            for (let gy = 0.09; gy <= 0.93 && !star; gy += 0.075) {
+              const ex = Math.round(gx * canvas.width);
+              const ey = Math.round(gy * canvas.height);
+              const hv = gu.hover(ex, ey) as any;
+              if (hv && hv.kind === 0 && hv.id != null) {
+                star = { x: ex, y: ey, id: Number(hv.id), name: String(hv.name ?? '') };
+              }
+            }
+          }
+          if (star) {
+            const hov = gu.hover(star.x, star.y) as any;
+            interact.repoHoverKept = {
+              kind: hov?.kind ?? -1,
+              stillRepo: hov?.kind === 0 && Number(hov?.id) === star.id,
+              name: hov?.name ?? '',
+            };
+            const rr2 = rect();
+            const sx2 = rr2.left + star.x * (rr2.width / canvas.width);
+            const sy2 = rr2.top + star.y * (rr2.height / canvas.height);
+            canvas.dispatchEvent(new MouseEvent('mousedown', { clientX: sx2, clientY: sy2, button: 0, bubbles: true }));
+            await sleep(120);
+            canvas.dispatchEvent(new MouseEvent('mouseup', { clientX: sx2, clientY: sy2, button: 0, bubbles: true }));
+            await sleep(900);
+            const navR = gu.navigation();
+            const detail = await fetch(`/api/repo/${star.id}`)
+              .then((r) => r.json())
+              .catch(() => null);
+            const expected = detail?.community != null ? Number(detail.community) : null;
+            interact.repoStarClickOpensGalaxy = {
+              hoverRepoId: star.id,
+              hoverRepoName: star.name,
+              expectedCommunity: expected,
+              focusId: navR?.focus_id ?? null,
+              selKind: navR?.sel_kind ?? -1,
+              pass:
+                navR?.sel_kind === 1 &&
+                navR?.focus_id != null &&
+                (expected == null || expected === navR.focus_id),
+            };
+            // la fiche GALAXIE est ouverte — pas la fiche repo
+            interact.repoStarClickPanels = {
+              galaxyOpen: !!document.querySelector('.panel.repo-panel'),
+              repoOpen: !!document.querySelector('.panel.repo'),
+            };
+            gu.flyToPos(0, 0, 0, 1.6e6); // nettoyage : retour vue globale
+            await sleep(1200);
+          } else {
+            interact.repoStarClickOpensGalaxy = { pass: false, reason: 'aucune étoile au balayage' };
+          }
+
           // 5. RESIZE RÉEL via ResizeObserver (retour P0 : l'observer est
           //    désormais enregistré — le return prématuré l'empêchait)
           const before = { w: canvas.width, h: canvas.height };
@@ -749,11 +812,11 @@ export default function App() {
           // cherche un label de REPOSITORY (pas galaxie), avec retry : les
           // labels de repos streamés apparaissent après le retour à l'univers
           let labelBtn: HTMLElement | null = null;
-          for (let attempt = 0; attempt < 6 && !labelBtn; attempt++) {
+          for (let attempt = 0; attempt < 14 && !labelBtn; attempt++) {
             labelBtn = ([...document.querySelectorAll('.labels .label.clickable')].find(
               (el) => !el.classList.contains('galaxy-label'),
             ) ?? null) as HTMLElement | null;
-            if (!labelBtn) await sleep(500);
+            if (!labelBtn) await sleep(600);
           }
           labelBtn ??= document.querySelector('.labels .label.clickable') as HTMLElement | null;
           if (labelBtn) {
@@ -761,25 +824,17 @@ export default function App() {
             labelBtn.click();
             await sleep(1600); // voyage + ouverture de la fiche
             const navL = gu.navigation();
-            interact.labelClick = { kind, selKind: navL?.sel_kind ?? -1, focusId: navL?.focus_id ?? null };
-            // 7. ONGLETS DE LA FICHE REPO (si le label cliqué était un repo)
-            if (navL?.sel_kind === 3) {
-              await sleep(800); // laisse la fiche charger ses métadonnées
-              const tabs = [...document.querySelectorAll('.tabs .tab')].map((b) => (b.textContent ?? '').trim());
-              interact.repoTabs = { present: tabs.length > 0, tabs };
-              const actTab = [...document.querySelectorAll('.tabs .tab')].find((b) => /Activité/.test(b.textContent ?? '')) as HTMLElement | undefined;
-              actTab?.click();
-              await sleep(500);
-              interact.activityTab = {
-                sparkline: !!document.querySelector('.spark'),
-                histIndisponible: (document.querySelector('.repo-body')?.textContent ?? '').includes('Historique indisponible'),
-                netGrowthShown: (document.querySelector('.repo-body')?.textContent ?? '').includes('Croissance nette'),
-              };
-              const relTab = [...document.querySelectorAll('.tabs .tab')].find((b) => /Relations/.test(b.textContent ?? '')) as HTMLElement | undefined;
-              relTab?.click();
-              await sleep(400);
-              interact.relationsTab = { items: document.querySelectorAll('.similar-item').length };
-            }
+            interact.labelClick = {
+              kind,
+              selKind: navL?.sel_kind ?? -1,
+              focusId: navL?.focus_id ?? null,
+              // RÈGLE PRODUIT : un label de REPO en vue globale ouvre SA
+              // GALAXIE (sel_kind 1 + focus) — la fiche repo reste accessible
+              // via la recherche (chemins explicites).
+              repoLabelOpenedGalaxy:
+                (kind === 0 && navL?.sel_kind === 1 && navL?.focus_id != null) || kind === 1,
+              galaxyPanelShown: !!document.querySelector('.panel.repo-panel'),
+            };
           }
 
           // 8. PALETTE Ctrl+K → taper → clic résultat → fiche repo → onglets
@@ -1083,6 +1138,19 @@ export default function App() {
             setSelectedRepo(null);
             setSelectedGalaxy(Number(l.id));
             pushNav({ kind: 'galaxy', id: Number(l.id), label: l.name });
+          } else if (engineStats?.focus_id == null && l.community != null) {
+            // VUE GLOBALE : un label de REPO ouvre SA GALAXIE — même règle que
+            // le picking canvas (le repo redevient cliquable une fois sa
+            // galaxie ouverte). Recherche/relations restent des chemins
+            // explicites vers un repo.
+            gu.flyToGalaxyById(Number(l.community));
+            setSelectedRepo(null);
+            setSelectedGalaxy(Number(l.community));
+            pushNav({
+              kind: 'galaxy',
+              id: Number(l.community),
+              label: galaxyNamesRef.current.get(Number(l.community)) ?? `Galaxie #${l.community}`,
+            });
           } else {
             void gu.navigateRepo(l.id);
           }

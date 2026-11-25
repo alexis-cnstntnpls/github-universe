@@ -69,6 +69,9 @@ export interface LabelHit {
   y: number;
   /** 0 = étoile (repo), 1 = galaxie (communauté) */
   kind: number;
+  /** Identité de communauté (galaxie propriétaire du repo, ou la galaxie
+   *  elle-même) : en vue GLOBALE, cliquer un repo ouvre SA galaxie. */
+  community: number;
 }
 
 // ---- API REST (gu-data-model) ----

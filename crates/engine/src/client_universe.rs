@@ -930,9 +930,9 @@ impl ClientUniverse {
         focus: Option<super::FocusGalaxy>,
         filter_langs: &[u32],
         filter_min_stars_log: f32,
-    ) -> Vec<(RepoId, String, f32, f32, u8)> {
+    ) -> Vec<(RepoId, String, f32, f32, u8, u32)> {
         let min_sprite_px = if focus.is_some() { 2.4 } else { 7.0 };
-        let mut out: Vec<(RepoId, String, f32, f32, f32, u8)> = Vec::new();
+        let mut out: Vec<(RepoId, String, f32, f32, f32, u8, u32)> = Vec::new();
         for tile in self.tiles.values() {
             if tile.slot.is_none() {
                 continue; // uniquement les tuiles rendues
@@ -973,13 +973,13 @@ impl ClientUniverse {
                     if name.is_empty() {
                         continue;
                     }
-                    out.push((s.id, name, sx, sy, sprite_px * (0.5 + s.intensity), 0));
+                    out.push((s.id, name, sx, sy, sprite_px * (0.5 + s.intensity), 0, s.community as u32));
                 }
             }
         }
         out.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
         // Anti-chevauchement écran pour garder les labels lisibles
-        let mut kept: Vec<(RepoId, String, f32, f32, f32, u8)> = Vec::with_capacity(budget);
+        let mut kept: Vec<(RepoId, String, f32, f32, f32, u8, u32)> = Vec::with_capacity(budget);
         for item in out {
             if kept.len() >= budget {
                 break;
@@ -990,7 +990,7 @@ impl ClientUniverse {
             }
         }
         if kept.is_empty() && focus.is_none() {
-            let mut gals: Vec<(RepoId, String, f32, f32, f32, u8)> = Vec::new();
+            let mut gals: Vec<(RepoId, String, f32, f32, f32, u8, u32)> = Vec::new();
             for g in &self.galaxies {
                 let rel = (DVec3::from(g.centroid) - cam_pos).as_vec3();
                 let dist = rel.length().max(1.0);
@@ -999,7 +999,7 @@ impl ClientUniverse {
                     continue;
                 }
                 if let Some((sx, sy, _z)) = gu_spatial::project(rel, view_proj, width, height) {
-                    gals.push((g.id as RepoId, g.label.clone(), sx, sy, screen_r, 1));
+                    gals.push((g.id as RepoId, g.label.clone(), sx, sy, screen_r, 1, g.id as u32));
                 }
             }
             gals.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
@@ -1013,7 +1013,30 @@ impl ClientUniverse {
                 }
             }
         }
-        kept.into_iter().map(|(id, n, x, y, _, k)| (id, n, x, y, k)).collect()
+        kept.into_iter().map(|(id, n, x, y, _, k, c)| (id, n, x, y, k, c)).collect()
+    }
+
+    /// Galaxie possédant une ÉTOILE, résolue par IDENTITÉ de communauté
+    /// (celle de la tuile chargée contenant le repo) → (community_id,
+    /// label, centre, rayon). Sert au picking en vue globale : cliquer un
+    /// repo sans avoir ouvert sa galaxie ouvre LA GALAXIE (règle produit).
+    pub fn galaxy_of_star(&self, repo_id: RepoId) -> Option<(u32, String, [f64; 3], f32)> {
+        let mut community: Option<u16> = None;
+        'outer: for tile in self.tiles.values() {
+            // même critère que le picking : uniquement les tuiles rendues
+            if tile.slot.is_none() {
+                continue;
+            }
+            for s in &tile.stars {
+                if s.id == repo_id {
+                    community = Some(s.community);
+                    break 'outer;
+                }
+            }
+        }
+        let cid = community? as u32;
+        let g = self.galaxies.iter().find(|g| g.id == cid)?;
+        Some((cid, g.label.clone(), g.centroid, g.radius as f32))
     }
 }
 
@@ -1035,6 +1058,68 @@ mod tests {
         let u = cu();
         let code = NodeCode { depth: 3, code: 42 };
         assert!(u.tile_requestable(code));
+    }
+
+    /// Règle produit : en vue globale, cliquer une étoile ouvre SA GALAXIE —
+    /// la résolution doit être EXACTE (community_id de la tuile), pas
+    /// géométrique, et silencieusement absente si la galaxie est inconnue.
+    #[test]
+    fn galaxy_of_star_par_identite_de_communaute() {
+        use bytemuck::Zeroable;
+        use gu_data_model::GalaxyShape;
+        let mut u = cu();
+        u.galaxies.push(GalaxyInfo {
+            id: 7,
+            label: "Intelligence artificielle".to_string(),
+            keywords: vec![],
+            color: [180, 120, 255],
+            centroid: [1.2e6, 0.0, 0.0],
+            radius: 5.0e4,
+            count: 3,
+            shape: GalaxyShape::Spiral,
+            activity: 0.0,
+            basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        });
+        u.by_id.insert(42, ([1.2e6, 0.0, 0.0], "org/repo-42".to_string()));
+        let code = NodeCode { depth: 3, code: 42 };
+        u.tiles.insert(
+            code,
+            Tile {
+                code,
+                anchor: [1.2e6, 0.0, 0.0],
+                stars: vec![WireStar {
+                    id: 42,
+                    pos: [0.0, 0.0, 0.0],
+                    size: 3.0,
+                    color: 0xb478ffff,
+                    pulse: 0.0,
+                    intensity: 1.0,
+                    lang: 1,
+                    stars_log: 250,
+                    community: 7,
+                    flags: 0,
+                    _pad: [0; 5],
+                }],
+                names: vec!["org/repo-42".to_string()],
+                aggs: vec![],
+                links: vec![],
+                slot: Some(0), // tuile rendue : même critère que le picking
+                self_agg: WireAgg::zeroed(),
+            },
+        );
+        let (cid, label, centroid, radius) = u.galaxy_of_star(42).expect("galaxie résolue");
+        assert_eq!(cid, 7, "identité de communauté exacte");
+        assert_eq!(label, "Intelligence artificielle");
+        assert_eq!(centroid, [1.2e6, 0.0, 0.0]);
+        assert!((radius - 5.0e4).abs() < 1.0);
+        // étoile inconnue OU tuile non rendue OU galaxie absente → None
+        // (le picking retombe alors sur le repo — pas d'invention).
+        assert!(u.galaxy_of_star(999).is_none());
+        u.tiles.get_mut(&code).unwrap().slot = None;
+        assert!(u.galaxy_of_star(42).is_none(), "tuile non rendue : pas de résolution");
+        u.tiles.get_mut(&code).unwrap().slot = Some(0);
+        u.galaxies.clear();
+        assert!(u.galaxy_of_star(42).is_none(), "galaxie inconnue : pas de résolution");
     }
 
     #[test]

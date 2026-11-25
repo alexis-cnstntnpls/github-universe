@@ -132,6 +132,10 @@ pub struct LabelHit {
     pub y: f32,
     /// 0 = étoile (repo), 1 = galaxie (communauté)
     pub kind: u8,
+    /// Identité de communauté de l'objet (galaxie propriétaire du repo,
+    /// ou la galaxie elle-même) : en vue GLOBALE, un label/clic de repo
+    /// doit ouvrir SA galaxie — le frontend route par cette identité.
+    pub community: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1041,7 +1045,26 @@ impl Engine {
     /// Picking : rayon depuis le pixel (px, py) → étoile la plus proche,
     /// sinon galaxie dont le disque projeté contient le curseur.
     pub fn pick(&mut self, px: f32, py: f32) -> Option<PickHit> {
-        let hit = self.pick_query(px, py);
+        let mut hit = self.pick_query(px, py);
+        // VUE GLOBALE (aucune galaxie ouverte) : un clic sur une ÉTOILE ouvre
+        // SA GALAXIE — pas le repo directement (règle produit : les repos ne
+        // sont directement cliquables qu'une fois leur galaxie visitée).
+        // Résolution par IDENTITÉ de communauté exacte. Le SURVOL n'est pas
+        // affecté (hover() renvoie toujours l'étoile).
+        if let Some(h) = &hit {
+            if h.kind == 0 && self.focus.is_none() {
+                if let Some((cid, label, centroid, radius)) = self.universe.galaxy_of_star(h.id) {
+                    hit = Some(PickHit {
+                        id: cid as RepoId,
+                        name: label,
+                        pos: centroid,
+                        screen: h.screen,
+                        kind: 1,
+                        radius,
+                    });
+                }
+            }
+        }
         self.hovered = hit.as_ref().map(|h| h.id);
         // Sélection typée CENTRALE : le kind du hit détermine la variante —
         // un id de galaxie n'atteint JAMAIS le chemin « repository ».
@@ -1594,7 +1617,7 @@ impl Engine {
                 self.filter_min_stars_log,
             )
             .into_iter()
-            .map(|(id, name, x, y, kind)| LabelHit { id, name, x, y, kind })
+            .map(|(id, name, x, y, kind, community)| LabelHit { id, name, x, y, kind, community })
             .collect();
         (self.callbacks.on_labels)(labels);
 
