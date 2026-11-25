@@ -1584,11 +1584,16 @@ impl Engine {
         self.finish_stats(dt, t0, &draws, requests.len())
     }
 
-    fn finish_stats(&mut self, dt: f32, t0: Instant, _draws: &DrawList, _n_requests: usize) -> Stats {
+    fn finish_stats(&mut self, dt: f32, t0: Instant, draws: &DrawList, _n_requests: usize) -> Stats {
         let elapsed = t0.elapsed().as_secs_f32();
         let frame_ms = elapsed * 1000.0;
         self.frame_ms_ema += (frame_ms - self.frame_ms_ema) * 0.05;
-        self.fps = if dt > 1e-6 { 1.0 / dt } else { 60.0 };
+        if dt.is_finite() && dt > 1e-6 {
+            // EMA of frame duration, not instantaneous FPS (biased by fast frames).
+            let alpha = 1.0 - (-dt / 0.35).exp();
+            let previous = 1.0 / self.fps.max(1.0);
+            self.fps = 1.0 / (previous + alpha * (dt - previous));
+        }
         // charge = travail CPU SEUL (indépendant du vsync : max(cpu, dt) était
         // TOUJOURS ≥ 16,67 ms sur 60 Hz → remontée impossible) ; le vsync
         // manqué (> 1,35× budget) est intégré côté contrôleur (GPU-bound).
@@ -1596,7 +1601,9 @@ impl Engine {
         self.frame_index += 1;
         self.stats_accum += 1;
 
-        // labels projetés (budget, filtrés par taille apparente)
+        // Update DOM labels at 30 Hz max, keeping every rendered frame independent.
+        // Native callers still get a Stats value for every frame.
+        if self.frame_index % 2 == 0 || self.frame_index == 1 {
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
         let vp = self.camera.view_proj(aspect);
         let label_fov = match self.camera.mode {
@@ -1618,17 +1625,19 @@ impl Engine {
                 self.focus,
                 &self.filter_langs,
                 self.filter_min_stars_log,
+                &draws.star_draws,
             )
             .into_iter()
             .map(|(id, name, x, y, kind, community)| LabelHit { id, name, x, y, kind, community })
             .collect();
         (self.callbacks.on_labels)(labels);
+        }
 
         let ds = self.renderer.draw_stats;
         let stats = Stats {
             fps: self.fps,
             frame_ms: self.frame_ms_ema,
-            draw_calls: ds.star_draws + ds.halo_draws + ds.agg_draws + ds.link_draws + 1 + 3,
+            draw_calls: self.renderer.submitted_draw_calls,
             star_instances: ds.star_instances,
             agg_instances: ds.agg_instances,
             tiles_loaded: self.universe.tiles.len(),
@@ -1828,7 +1837,7 @@ impl Engine {
         Stats {
             fps: self.fps,
             frame_ms: self.frame_ms_ema,
-            draw_calls: ds.star_draws + ds.halo_draws + ds.agg_draws + ds.link_draws,
+            draw_calls: self.renderer.submitted_draw_calls,
             star_instances: ds.star_instances,
             agg_instances: ds.agg_instances,
             tiles_loaded: self.universe.tiles.len(),

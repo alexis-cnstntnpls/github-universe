@@ -526,3 +526,5 @@ html, body, #root {
 @media (max-width: 600px) {
   .panel.repo-panel { top: auto; bottom: 52px; max-height: 42dvh; width: min(310px, calc(100vw - 28px)); }
 }
+
+.hud-fps { color: var(--text); font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; flex: none; }

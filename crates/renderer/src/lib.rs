@@ -339,6 +339,9 @@ pub struct Renderer {
     post_uniform_buf: Buffer,
     post_bg_scene: BindGroup, // sampler + scene + uniform (bright/blur)
     composite_bg: BindGroup,   // groupe 1 : texture bloom pour composite
+    bloom_source_bgs: Vec<BindGroup>,
+    bloom_ping_bgs: Vec<BindGroup>,
+    pub submitted_draw_calls: usize,
     pub draw_stats: DrawStats,
     // système planétaire (sélection)
     planet_pipeline: RenderPipeline,
@@ -362,13 +365,10 @@ pub struct Renderer {
 /// Tous les write_buffer sont faits avant le submit : chaque pass lit SON slot, pas de course.
 #[allow(clippy::too_many_arguments)]
 fn record_post_pass(
-    device: &Device,
     queue: &Queue,
     encoder: &mut CommandEncoder,
-    post_bgl: &BindGroupLayout,
-    sampler: &Sampler,
     post_uniform_buf: &Buffer,
-    src_view: &TextureView,
+    bg: &BindGroup,
     dst_view: &TextureView,
     pipeline: &RenderPipeline,
     slot: u32,
@@ -399,22 +399,6 @@ fn record_post_pass(
         _pad: [0.0; 3],
     };
     queue.write_buffer(post_uniform_buf, (slot as u64) * 256, bytemuck::bytes_of(&u));
-    let bg = device.create_bind_group(&BindGroupDescriptor {
-        label: Some(label),
-        layout: post_bgl,
-        entries: &[
-            BindGroupEntry { binding: 0, resource: BindingResource::Sampler(sampler) },
-            BindGroupEntry { binding: 1, resource: BindingResource::TextureView(src_view) },
-            BindGroupEntry {
-                binding: 2,
-                resource: BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: post_uniform_buf,
-                    offset: 0,
-                    size: std::num::NonZeroU64::new(256),
-                }),
-            },
-        ],
-    });
     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -432,8 +416,22 @@ fn record_post_pass(
         multiview_mask: None,
     });
     pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, &bg, &[slot * 256]);
+    pass.set_bind_group(0, bg, &[slot * 256]);
     pass.draw(0..3, 0..1);
+}
+
+fn post_source_bg(device: &Device, layout: &BindGroupLayout, sampler: &Sampler, uniform: &Buffer, view: &TextureView) -> BindGroup {
+    device.create_bind_group(&BindGroupDescriptor {
+        label: Some("cached_post_source"),
+        layout,
+        entries: &[
+            BindGroupEntry { binding: 0, resource: BindingResource::Sampler(sampler) },
+            BindGroupEntry { binding: 1, resource: BindingResource::TextureView(view) },
+            BindGroupEntry { binding: 2, resource: BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: uniform, offset: 0, size: std::num::NonZeroU64::new(256),
+            }) },
+        ],
+    })
 }
 
 impl Renderer {
@@ -967,6 +965,8 @@ impl Renderer {
             }],
         });
 
+        let bloom_source_bgs = bloom_view.iter().map(|v| post_source_bg(device, &post_bgl, &sampler, &post_uniform_buf, v)).collect();
+        let bloom_ping_bgs = bloom_ping_view.iter().map(|v| post_source_bg(device, &post_bgl, &sampler, &post_uniform_buf, v)).collect();
         Self {
             config,
             bg_pipeline,
@@ -1016,6 +1016,9 @@ impl Renderer {
             post_uniform_buf,
             post_bg_scene,
             composite_bg,
+            bloom_source_bgs,
+            bloom_ping_bgs,
+            submitted_draw_calls: 0,
             draw_stats: DrawStats::default(),
         }
     }
@@ -1154,6 +1157,8 @@ impl Renderer {
         self.bloom_view = bloom_view;
         self.bloom_ping = bloom_ping;
         self.bloom_ping_view = bloom_ping_view;
+        self.bloom_source_bgs = self.bloom_view.iter().map(|v| post_source_bg(device, &self.post_bgl, &self.sampler, &self.post_uniform_buf, v)).collect();
+        self.bloom_ping_bgs = self.bloom_ping_view.iter().map(|v| post_source_bg(device, &self.post_bgl, &self.sampler, &self.post_uniform_buf, v)).collect();
         // recrée les bind groups qui référencent les vues
         self.post_bg_scene = device.create_bind_group(&BindGroupDescriptor {
             label: Some("post_bg_scene"),
@@ -1289,6 +1294,7 @@ impl Renderer {
         debug_assert_eq!(g.resolution, [self.scene_tex.width() as f32, self.scene_tex.height() as f32]);
         self.write_globals(queue, g);
         self.draw_stats = draws.stats();
+        self.submitted_draw_calls = 0;
 
         let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("frame") });
         let stage = self.config.debug_stage;
@@ -1331,6 +1337,7 @@ impl Renderer {
             if stage != 3 {
                 pass.set_pipeline(&self.bg_pipeline);
                 pass.set_bind_group(0, &self.bg_bg, &[]);
+                self.submitted_draw_calls += 1;
                 pass.draw(0..3, 0..1);
             }
             // impostors de galaxies (vue lointaine) — voile additif
@@ -1338,6 +1345,7 @@ impl Renderer {
             if stage != 1 && stage != 3 && self.galaxy_count > 0 {
                 pass.set_pipeline(&self.galaxy_pipeline);
                 pass.set_bind_group(0, &self.galaxy_bg, &[]);
+                self.submitted_draw_calls += 1;
                 pass.draw(0..6, 0..self.galaxy_count);
             }
             // agrégats (loin)
@@ -1348,6 +1356,7 @@ impl Renderer {
                 for d in &draws.agg_draws {
                     if let Some(bg) = &self.tiles[d.slot as usize].agg_bg {
                         pass.set_bind_group(1, bg, &[d.slot * TILE_UNIFORM_ALIGN as u32]);
+                        self.submitted_draw_calls += 1;
                         pass.draw(0..6, d.first_instance..d.first_instance + d.instance_count);
                     }
                 }
@@ -1359,6 +1368,7 @@ impl Renderer {
                 for d in &draws.link_draws {
                     if let Some(bg) = &self.tiles[d.slot as usize].link_bg {
                         pass.set_bind_group(1, bg, &[d.slot * TILE_UNIFORM_ALIGN as u32]);
+                        self.submitted_draw_calls += 1;
                         pass.draw(d.first_vertex..d.first_vertex + d.vertex_count, 0..1);
                     }
                 }
@@ -1368,6 +1378,7 @@ impl Renderer {
                 pass.set_pipeline(&self.link_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &self.sys_link_bg, &[SYSTEM_SLOT as u32 * TILE_UNIFORM_ALIGN as u32]);
+                self.submitted_draw_calls += 1;
                 pass.draw(0..self.sys_rings_count, 0..1);
             }
             // étoiles (additives) avant les planètes : une planète OPAQUE
@@ -1380,6 +1391,7 @@ impl Renderer {
                 for d in &draws.star_draws {
                     if let Some(bg) = &self.tiles[d.slot as usize].star_bg {
                         pass.set_bind_group(1, bg, &[d.slot * TILE_UNIFORM_ALIGN as u32]);
+                        self.submitted_draw_calls += 1;
                         pass.draw(0..6, d.first_instance..d.first_instance + d.instance_count);
                     }
                 }
@@ -1392,6 +1404,7 @@ impl Renderer {
                 for d in &draws.halo_draws {
                     if let Some(bg) = &self.tiles[d.slot as usize].star_bg {
                         pass.set_bind_group(1, bg, &[d.slot * TILE_UNIFORM_ALIGN as u32]);
+                        self.submitted_draw_calls += 1;
                         pass.draw(0..6, d.first_instance..d.first_instance + d.instance_count);
                     }
                 }
@@ -1404,13 +1417,15 @@ impl Renderer {
                 pass.set_pipeline(&self.planet_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
                 pass.set_bind_group(1, &self.sys_bg, &[]);
+                self.submitted_draw_calls += 1;
                 pass.draw(0..6, 0..self.system_count);
             }
         }
 
         // ---- 2. bloom ----
         if self.config.bloom && stage < 2 {
-            self.bloom_passes(device, queue, &mut encoder);
+            self.bloom_passes(queue, &mut encoder);
+            self.submitted_draw_calls += 1 + 2 * BLOOM_LEVELS as usize + 2 * (BLOOM_LEVELS as usize - 1);
         }
 
         // debug stage 8 : blit de bloom[0] ; stage 9 : blit de la scène (après bloom)
@@ -1471,6 +1486,7 @@ impl Renderer {
             });
             pass.set_pipeline(&self.blur_ldr_pipeline);
             pass.set_bind_group(0, &bg, &[30 * 256]);
+            self.submitted_draw_calls += 1;
             pass.draw(0..3, 0..1);
             drop(pass);
             queue.submit([encoder.finish()]);
@@ -1516,18 +1532,19 @@ impl Renderer {
             pass.set_pipeline(&self.composite_pipeline);
             pass.set_bind_group(0, &self.post_bg_scene, &[31 * 256]);
             pass.set_bind_group(1, &self.composite_bg, &[]);
+            self.submitted_draw_calls += 1;
             pass.draw(0..3, 0..1);
         }
 
         queue.submit([encoder.finish()]);
     }
 
-    fn bloom_passes(&mut self, device: &Device, queue: &Queue, encoder: &mut CommandEncoder) {
+    fn bloom_passes(&mut self, queue: &Queue, encoder: &mut CommandEncoder) {
         let (w0, h0) = self.scene_size();
         let mut slot: u32 = 0;
         // bright : scène -> bloom[0]
-        record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
-            &self.scene_view, &self.bloom_view[0], &self.bright_pipeline, slot,
+        record_post_pass(queue, encoder, &self.post_uniform_buf,
+            &self.post_bg_scene, &self.bloom_view[0], &self.bright_pipeline, slot,
             [1.0 / w0 as f32, 1.0 / h0 as f32], [0.75, 0.0], [w0 as f32, h0 as f32], "bright", false);
         slot += 1;
         for i in 0..BLOOM_LEVELS as usize {
@@ -1536,19 +1553,19 @@ impl Renderer {
             let h = (h0 / div).max(1);
             let texel = [1.0 / w as f32, 1.0 / h as f32];
             // flou H : bloom[i] -> ping[i]
-            record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
-                &self.bloom_view[i], &self.bloom_ping_view[i], &self.blur_pipeline, slot,
+            record_post_pass(queue, encoder, &self.post_uniform_buf,
+                &self.bloom_source_bgs[i], &self.bloom_ping_view[i], &self.blur_pipeline, slot,
                 texel, [0.0, 1.0], [w as f32, h as f32], "blurH", false);
             slot += 1;
             // flou V : ping[i] -> bloom[i]
-            record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
-                &self.bloom_ping_view[i], &self.bloom_view[i], &self.blur_pipeline, slot,
+            record_post_pass(queue, encoder, &self.post_uniform_buf,
+                &self.bloom_ping_bgs[i], &self.bloom_view[i], &self.blur_pipeline, slot,
                 texel, [0.0, 0.0], [w as f32, h as f32], "blurV", false);
             slot += 1;
             // downsample vers le niveau suivant
             if i + 1 < BLOOM_LEVELS as usize {
-                record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
-                    &self.bloom_view[i], &self.bloom_view[i + 1], &self.bright_pipeline, slot,
+                record_post_pass(queue, encoder, &self.post_uniform_buf,
+                    &self.bloom_source_bgs[i], &self.bloom_view[i + 1], &self.bright_pipeline, slot,
                     texel, [0.0, 0.0], [w as f32, h as f32], "downsample", false);
                 slot += 1;
             }
@@ -1561,8 +1578,8 @@ impl Renderer {
             let sh = (h0 / src_div).max(1);
             let dw = (w0 / dst_div).max(1);
             let dh = (h0 / dst_div).max(1);
-            record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,
-                &self.bloom_view[i], &self.bloom_view[i - 1], &self.upsample_pipeline, slot,
+            record_post_pass(queue, encoder, &self.post_uniform_buf,
+                &self.bloom_source_bgs[i], &self.bloom_view[i - 1], &self.upsample_pipeline, slot,
                 [1.0 / sw as f32, 1.0 / sh as f32], [0.55, 0.0], [dw as f32, dh as f32], "upsample", true);
             slot += 1;
         }

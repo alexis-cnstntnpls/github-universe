@@ -263,9 +263,10 @@ export default function Hud({ stats, meta, deviceLost, error, selectedGalaxyId, 
         {repoName && <span className="hud-repo">{repoName}</span>}
         {stats?.traveling && <span className="hud-travel">voyage…</span>}
         {meta?.data_freshness && <span className="dim hud-fresh">données : {meta.data_freshness}</span>}
+        {stats && <span className="hud-fps" title={`Qualité ${QUALITY_NAMES[stats.quality] ?? stats.quality} · résolution ${Math.round(stats.render_scale * 100)} %`}>{stats.fps.toFixed(0)} FPS</span>}
         {devMode && stats && (
           <span className="hud-dev">
-            {stats.fps.toFixed(0)} FPS · {stats.frame_ms.toFixed(1)} ms · {stats.star_instances.toLocaleString('fr-FR')} étoiles ·{' '}
+            {stats.frame_ms.toFixed(1)} ms CPU · {stats.star_instances.toLocaleString('fr-FR')} étoiles ·{' '}
             {stats.draw_calls} draws · q{stats.quality} · rs{stats.render_scale.toFixed(2)} · vs{stats.view_scale.toFixed(2)} ·{' '}
             ({stats.camera.pos.map((v) => v.toExponential(1)).join(', ')})
           </span>

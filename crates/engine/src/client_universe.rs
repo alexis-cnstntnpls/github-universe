@@ -609,7 +609,7 @@ impl ClientUniverse {
         self.frame_no = self.frame_no.wrapping_add(1);
 
         // pile de traversal : (code, parent_slot, index_dans_aggs_parent)
-        let mut stack: Vec<(NodeCode, Option<(usize, u32)>)> = vec![(NodeCode::ROOT, None)];
+        let mut stack: Vec<(NodeCode, Option<(usize, u32, bool)>)> = vec![(NodeCode::ROOT, None)];
         while let Some((code, parent_hint)) = stack.pop() {
             let center = code.center();
             let radius = code.half_size() * 1.7321;
@@ -642,8 +642,8 @@ impl ClientUniverse {
                         requested_this_frame += 1;
                     }
                     // dessine l'agrégat du parent si disponible
-                    if let Some((slot, idx)) = parent_hint {
-                        if budget > 0 {
+                    if let Some((slot, idx, hidden)) = parent_hint {
+                        if budget > 0 && !hidden {
                             draws.agg_draws.push(StarDraw {
                                 slot: slot as u32,
                                 first_instance: idx,
@@ -665,7 +665,7 @@ impl ClientUniverse {
                         // éclate en enfants ; l'agrégat self s'estompe progressivement
                         let blend = smootherstep01((px - params.split_px * 0.75) / (params.split_px * 0.5));
                         draws.slot_fades.push((slot as u32, blend));
-                        if budget > 0 {
+                        if budget > 0 && t.self_agg.flags & 128 == 0 && blend < 0.95 {
                             draws.agg_draws.push(StarDraw {
                                 slot: slot as u32,
                                 first_instance: 0,
@@ -675,7 +675,7 @@ impl ClientUniverse {
                         }
                         for (i, agg) in t.aggs.iter().enumerate().skip(1) {
                             let child = NodeCode { depth: code.depth + 1, code: agg.code };
-                            stack.push((child, Some((slot, i as u32))));
+                            stack.push((child, Some((slot, i as u32, agg.flags & 128 != 0))));
                         }
                     } else {
                         draws.slot_fades.push((slot as u32, 0.0));
@@ -684,7 +684,7 @@ impl ClientUniverse {
                         let resolved_leaf = !has_children && px > params.star_px
                             && !t.stars.is_empty() && t.stars.len() <= budget
                             && t.stars.iter().all(|s| s.flags & FLAG_SAMPLED == 0);
-                        if !resolved_leaf && px > 1.0 && budget > 0 {
+                        if !resolved_leaf && px > 1.0 && budget > 0 && t.self_agg.flags & 128 == 0 {
                             draws.agg_draws.push(StarDraw {
                                 slot: slot as u32,
                                 first_instance: 0,
@@ -930,14 +930,19 @@ impl ClientUniverse {
         focus: Option<super::FocusGalaxy>,
         filter_langs: &[u32],
         filter_min_stars_log: f32,
+        visible_stars: &[StarDraw],
     ) -> Vec<(RepoId, String, f32, f32, u8, u32)> {
         let min_sprite_px = if focus.is_some() { 2.4 } else { 7.0 };
         let mut out: Vec<(RepoId, String, f32, f32, f32, u8, u32)> = Vec::new();
-        for tile in self.tiles.values() {
-            if tile.slot.is_none() {
-                continue; // uniquement les tuiles rendues
+        let mut visible = [None; MAX_TILE_SLOTS];
+        for draw in visible_stars {
+            if let Some(entry) = visible.get_mut(draw.slot as usize) {
+                *entry = Some((draw.first_instance as usize, draw.instance_count as usize));
             }
-            for (i, s) in tile.stars.iter().enumerate() {
+        }
+        for tile in self.tiles.values() {
+            let Some((first, count)) = tile.slot.and_then(|s| visible.get(s).copied().flatten()) else { continue; };
+            for (i, s) in tile.stars.iter().enumerate().skip(first).take(count) {
                 if s.flags & gu_api_sampled_flag() != 0 {
                     continue;
                 }
