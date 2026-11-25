@@ -80,7 +80,11 @@ fn fs_upsample(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
 @fragment
 fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = frag.xy / P.resolution;
-    var hdr = textureSampleLevel(tex, samp, uv, 0.0).rgb;
+    let sc = textureSampleLevel(tex, samp, uv, 0.0);
+    var hdr = sc.rgb;
+    // masque d'ombre (canal alpha de la cible HDR, écrit par le fond) : le
+    // bloom ne déborde pas dans l'ombre du trou noir
+    let shadow_mask = clamp(sc.a, 0.0, 1.0);
     // sécurité : la cible HDR est en float16 (max ~65504) — l'additif intensif peut
     // produire inf/NaN ; on clampe et on assainit avant le tonemap
     hdr = clamp(hdr, vec3<f32>(0.0), vec3<f32>(60000.0));
@@ -90,7 +94,7 @@ fn fs_composite(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     // le bloom n'est échantillonné que s'il est actif (évite de propager un NaN
     // d'une texture bloom non écrite quand strength == 0)
     if (P.strength > 0.0) {
-        hdr += textureSampleLevel(bloom_tex, samp, uv, 0.0).rgb * P.strength;
+        hdr += textureSampleLevel(bloom_tex, samp, uv, 0.0).rgb * P.strength * shadow_mask;
     }
     hdr *= P.exposure;
     // tonemap ACES + gamma

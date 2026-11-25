@@ -392,6 +392,12 @@ export default function App() {
         await snap('d4-full-again');
         app.setDebugStage(9); // blit de la SCÈNE BRUTE (avant composite) — univers visible ?
         await snap('d5-raw-scene');
+        // isolation des passes : quel stage dessine le disque gris au centre ?
+        for (const st of [5, 6, 7, 10, 11, 12]) {
+          app.setDebugStage(st);
+          await snap(`d-stage-${st}`);
+        }
+        app.setDebugStage(0);
         await post({ step: 'diag-done' });
         (document as any).title = 'DIAG OK';
       } catch (e) {

@@ -799,6 +799,10 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
     // les relations factuelles (`fork_of`) et les identités persistantes.
     sqlx::query("DELETE FROM nodes").execute(&mut *tx).await?;
     sqlx::query("DELETE FROM relations WHERE kind = 'similar'").execute(&mut *tx).await?;
+    // Les clusters des communautés qui vont disparaître (id >= N) sont
+    // supprimés AVANT les communautés : sinon la FK clusters_community_id
+    // bloque le DELETE quand le nouveau layout a moins de galaxies.
+    sqlx::query("DELETE FROM clusters WHERE community_id >= $1").bind(out.galaxies.len() as i32).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM clusters WHERE id >= $1").bind(out.clusters.len() as i32).execute(&mut *tx).await?;
     sqlx::query("DELETE FROM communities WHERE id >= $1").bind(out.galaxies.len() as i32).execute(&mut *tx).await?;
     // galaxies
@@ -858,6 +862,7 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
     }
     // nœuds de l'octree (positions f64) pour le streaming
     let points: Vec<(u64, [f64; 3])> = out.stars.iter().map(|s| (s.id, s.pos)).collect();
+    let colors: Vec<[u8; 3]> = out.stars.iter().map(|s| [s.visual.color[0], s.visual.color[1], s.visual.color[2]]).collect();
     let octree = Octree::build(&points, 12, 32);
     let mut nodes = Vec::new();
     collect_nodes(&octree.root, &mut nodes);
@@ -872,7 +877,15 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         .bind(n.code.half_size())
         .bind(n.count as i32)
         .bind(&[n.centroid.x, n.centroid.y, n.centroid.z])
-        .bind(0i32) // couleur calculée à la volée côté API si besoin
+        .bind({
+            let c = node_color(n, &colors);
+            u32::from_le_bytes([
+                c[0].clamp(0.0, 255.0) as u8,
+                c[1].clamp(0.0, 255.0) as u8,
+                c[2].clamp(0.0, 255.0) as u8,
+                255,
+            ]) as i32
+        })
         .bind(0.0f32)
         .execute(&mut *tx)
         .await?;
@@ -963,6 +976,44 @@ fn collect_nodes<'a>(node: &'a OctreeNode, out: &mut Vec<&'a OctreeNode>) {
         for c in children.iter() {
             collect_nodes(c, out);
         }
+    }
+}
+
+/// Couleur moyenne des repos contenus dans un nœud (feuilles : via `items` ;
+/// internes : moyenne pondérée par count des enfants). Utilisée pour teinter
+/// les agrégats de l'octree (évite les voiles gris neutres).
+fn node_color(node: &OctreeNode, colors: &[[u8; 3]]) -> [f64; 3] {
+    if let Some(children) = &node.children {
+        let mut acc = [0.0f64; 3];
+        let mut wsum = 0.0f64;
+        for c in children.iter() {
+            if c.count == 0 {
+                continue;
+            }
+            let cc = node_color(c, colors);
+            let w = c.count as f64;
+            acc[0] += cc[0] * w;
+            acc[1] += cc[1] * w;
+            acc[2] += cc[2] * w;
+            wsum += w;
+        }
+        if wsum > 0.0 {
+            return [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum];
+        }
+    }
+    let mut acc = [0.0f64; 3];
+    let mut n = 0.0f64;
+    for &(_, idx) in &node.items {
+        let c = colors[idx as usize];
+        acc[0] += c[0] as f64;
+        acc[1] += c[1] as f64;
+        acc[2] += c[2] as f64;
+        n += 1.0;
+    }
+    if n > 0.0 {
+        [acc[0] / n, acc[1] / n, acc[2] / n]
+    } else {
+        [0x8a as f64, 0x8f as f64, 0x98 as f64]
     }
 }
 

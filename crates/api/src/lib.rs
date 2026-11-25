@@ -602,7 +602,7 @@ async fn region(State(st): State<AppState>, Query(q): Query<RegionQuery>) -> Res
 /// étoiles si le nœud est assez profond et peu peuplé ; liens en profondeur.
 pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<RegionTile>, sqlx::Error> {
     let node = sqlx::query(
-        "SELECT code, depth, anchor, half_size, count, centroid, activity FROM nodes WHERE code = $1 AND depth = $2",
+        "SELECT code, depth, anchor, half_size, count, centroid, activity, color FROM nodes WHERE code = $1 AND depth = $2",
     )
     .bind(code as i64)
     .bind(depth as i16)
@@ -621,8 +621,13 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
     // ÉCRASAIT le trou noir central en vue globale (« le trou noir se barre
     // du centre »). La vue globale est portée par les 8 aggs d'enfants (une
     // région cohérente chacun), jamais par la racine elle-même.
+    // Même garde pour le self-agg d'un octant de profondeur 1 dont le
+    // centroïde s'effondre vers l'origine : c'est un artefact statistique,
+    // pas un objet réel — il ne doit pas voiler le trou noir.
+    let central_artefact =
+        depth <= 1 && (centroid[0] * centroid[0] + centroid[1] * centroid[1] + centroid[2] * centroid[2]) < (5.0e5 * 5.0e5);
     let mut aggs: Vec<WireAgg> = Vec::new();
-    if depth > 0 {
+    if depth > 0 && !central_artefact {
         aggs.push(WireAgg {
             code,
             count: count as u32,
@@ -632,7 +637,8 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
                 (centroid[2] - anchor[2]) as f32,
             ],
             size: (half * 2.0) as f32,
-            color: 0x8899bbff,
+            // couleur moyenne des repos du nœud (calculée au layout), gris neutre sinon
+            color: node.get::<Option<i32>, _>("color").map(|c| c as u32).filter(|c| *c != 0).unwrap_or(0x8899bbff),
             activity: node.get::<Option<f32>, _>("activity").unwrap_or(0.0),
             flags: 0,
             _pad: [0; 3],
@@ -640,7 +646,7 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
     }
     // enfants (depth+1, code >> 3 == code)
     let children = sqlx::query(
-        "SELECT code, count, centroid, activity FROM nodes WHERE depth = $1 AND (code >> 3) = $2 ORDER BY count DESC LIMIT 8",
+        "SELECT code, count, centroid, activity, color FROM nodes WHERE depth = $1 AND (code >> 3) = $2 ORDER BY count DESC LIMIT 8",
     )
     .bind((depth + 1) as i16)
     .bind(code as i64)
@@ -675,7 +681,7 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
                 (ccent[2] - anchor[2]) as f32,
             ],
             size: (half) as f32, // demi-taille du parent ≈ taille du nœud enfant
-            color: 0x8899bbff,
+            color: c.get::<Option<i32>, _>("color").map(|v| v as u32).filter(|v| *v != 0).unwrap_or(0x8899bbff),
             activity: cact.unwrap_or(0.0),
             flags: 0,
             _pad: [0; 3],

@@ -328,7 +328,10 @@ fn fs(@builtin(position) frag: vec4<f32>) -> FragOut {
     // conspicuous grain when tone mapped and gamma encoded.
 
     var out: FragOut;
-    out.color = vec4<f32>(col, 1.0);
+    // Canal alpha = MASQUE D'OMBRE du trou noir (0 au centre de l'ombre) :
+    // le composite final n'y ajoute PAS le bloom, garantissant une ombre
+    // réellement noire même avec un disque d'accrétion très lumineux autour.
+    out.color = vec4<f32>(col, bh.bg_trans);
     out.depth = out_depth;
     return out;
 }
