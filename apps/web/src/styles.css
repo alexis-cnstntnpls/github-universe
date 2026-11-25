@@ -483,3 +483,12 @@ html, body, #root {
   background: rgba(110, 168, 255, 0.16);
   text-shadow: 0 1px 3px #000, 0 0 12px rgba(130, 180, 255, 0.8);
 }
+
+.radar { position: fixed; left: 12px; bottom: 12px; z-index: 15; opacity: 0.85; pointer-events: auto; }
+.radar svg { display: block; background: rgba(10, 14, 22, 0.55); border: 1px solid var(--border); border-radius: 50%; backdrop-filter: blur(8px); }
+.radar-ring { fill: none; stroke: var(--border); stroke-width: 1; }
+.radar-ring.inner { opacity: 0.5; }
+.radar-axis { stroke: var(--border); stroke-width: 0.6; opacity: 0.6; }
+.radar-self { fill: var(--text); }
+.radar-dot { stroke: rgba(0,0,0,0.6); stroke-width: 0.8; }
+.radar-dot.focus { stroke: #fff; stroke-width: 1.4; }

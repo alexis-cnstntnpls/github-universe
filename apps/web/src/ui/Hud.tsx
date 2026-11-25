@@ -3,6 +3,7 @@ import { api } from '../api';
 import { gu } from '../gu';
 import type { GalaxyInfo, LangInfo, NavEntry, Stats, UniverseMeta } from '../types';
 import Topbar from './Topbar';
+import Radar from './Radar';
 
 interface Props {
   stats: Stats | null;
@@ -130,6 +131,17 @@ export default function Hud({ stats, meta, deviceLost, error, selectedGalaxyId, 
           </div>
         </div>
       )}
+
+      <Radar
+        camera={stats?.camera ? { pos: [...stats.camera.pos], target: [...stats.camera.target] } : null}
+        galaxies={galaxies}
+        focusId={stats?.focus_id ?? null}
+        onPickGalaxy={(id) => {
+          const g = galaxies.find((x) => Number(x.id) === id);
+          if (g) gu.flyToGalaxy(g.id, g.centroid[0], g.centroid[1], g.centroid[2], g.radius);
+          onGalaxyPick(id);
+        }}
+      />
 
       {showSettings && (
         <div className="panel settings">
