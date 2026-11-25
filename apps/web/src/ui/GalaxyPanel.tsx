@@ -63,16 +63,13 @@ export default function GalaxyPanel({
           >
             Visiter le projet phare ▸
           </button>
-          <div className="hint">
-            Vol vers le repository le plus populaire de la communauté (action explicite,
-            jamais automatique).
-          </div>
+          <div className="hint">Explorer le projet le plus populaire.</div>
 
           {d.languages.length > 0 && (
             <section>
               <h4>Langages dominants</h4>
               <ul className="lang-list">
-                {d.languages.map((l) => (
+                {d.languages.slice(0, 5).map((l) => (
                   <li key={l.language}>
                     <span className="lang-name">{l.language}</span>
                     <span className="lang-meta">
@@ -88,7 +85,7 @@ export default function GalaxyPanel({
             <section>
               <h4>Projets populaires</h4>
               <ul className="repo-list">
-                {d.top_repos.slice(0, 8).map((r) => (
+                {d.top_repos.slice(0, 5).map((r) => (
                   <li key={r.id}>
                     <button className="link-btn" onClick={() => onOpenRepo(r.id)}>
                       {r.name}
@@ -110,7 +107,7 @@ export default function GalaxyPanel({
                 complète{d.covered_24h ? ' (fenêtre 24 h couverte)' : ' — fenêtre 24 h NON couverte : croissance mesurée sur un fragment, périmètre affiché, pas une extrapolation'}.
               </div>
               <ul className="repo-list">
-                {d.growing.slice(0, 6).map((r) => (
+                {d.growing.slice(0, 4).map((r) => (
                   <li key={r.id}>
                     <button className="link-btn" onClick={() => onOpenRepo(r.id)}>
                       {r.name}

@@ -544,8 +544,8 @@ impl Engine {
         Renderer::new(device, RenderConfig {
             width: config.width,
             height: config.height,
-            render_scale: config.render_scale,
-            bloom: config.bloom,
+            render_scale: config.render_scale * config.quality_tier.render_scale(),
+            bloom: config.bloom && config.quality_tier.bloom(),
             bloom_strength: config.bloom_strength,
             exposure: config.exposure,
             star_scale: config.star_scale,
@@ -555,9 +555,10 @@ impl Engine {
         })
     }
 
-    fn make_offscreen(device: &Device, width: u32, height: u32, scale: f32) -> OffscreenTarget {
-        let w = ((width as f32) * scale).max(1.0) as u32;
-        let h = ((height as f32) * scale).max(1.0) as u32;
+    fn make_offscreen(device: &Device, width: u32, height: u32) -> OffscreenTarget {
+        // The final LDR output is canvas-sized, regardless of HDR quality.
+        let w = width.max(1);
+        let h = height.max(1);
         let tex = device.create_texture(&TextureDescriptor {
             label: Some("offscreen"),
             size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -593,7 +594,7 @@ impl Engine {
             });
         }
         let renderer = Self::make_renderer(&device, &config, TextureFormat::Bgra8Unorm);
-        let offscreen = Self::make_offscreen(&device, width, height, config.render_scale);
+        let offscreen = Self::make_offscreen(&device, width, height);
         Ok(Self {
             device,
             queue,
@@ -653,7 +654,7 @@ impl Engine {
         let surface_format = surface_config.as_ref().map(|c| c.format).unwrap_or(TextureFormat::Bgra8Unorm);
         let renderer = Self::make_renderer(&device, &config, surface_format);
         let offscreen = if config.debug_offscreen {
-            Some(Self::make_offscreen(&device, config.width, config.height, config.render_scale))
+            Some(Self::make_offscreen(&device, config.width, config.height))
         } else {
             None
         };
@@ -1351,11 +1352,17 @@ impl Engine {
     // -----------------------------------------------------------------------
 
     fn scene_size(&self) -> (u32, u32) {
-        let s = self.config.render_scale * self.quality.tier.render_scale();
-        (
-            ((self.config.width as f32) * s).max(1.0) as u32,
-            ((self.config.height as f32) * s).max(1.0) as u32,
-        )
+        self.renderer.scene_size()
+    }
+
+    // The actual HDR/depth/bloom attachments must match shader coordinates.
+    // Otherwise a quality change moves the ray-traced black hole to
+    // (scale * width/2, scale * height/2) while the stars remain centered.
+    fn sync_render_quality(&mut self) {
+        let mut rc = self.renderer.config;
+        rc.render_scale = self.config.render_scale * self.quality.tier.render_scale();
+        rc.bloom = self.config.bloom && self.quality.tier.bloom();
+        self.renderer.sync_config(&self.device, rc);
     }
 
     fn build_globals(&self, aspect: f32, scene_w: u32, scene_h: u32, dt: f32) -> GlobalsUniform {
@@ -1514,6 +1521,7 @@ impl Engine {
     /// Frame complète vers la surface (wasm) ou la cible offscreen (natif).
     pub fn frame(&mut self, dt: f32) -> Stats {
         let t0 = Instant::now();
+        self.sync_render_quality();
         if self.filters_dirty {
             self.renderer.set_filter_langs(&self.queue, &self.filter_langs);
             self.filters_dirty = false;
@@ -1533,11 +1541,6 @@ impl Engine {
         // météores du fond : couloirs célestes animés (CPU, ~16 quaternions)
         let meteors = self.update_meteors();
         self.renderer.write_meteors(&self.queue, &meteors);
-
-        // met à jour la config du renderer (échelle de rendu / bloom adaptatifs)
-        let tier = self.quality.tier;
-        self.renderer.config.render_scale = self.config.render_scale * tier.render_scale();
-        self.renderer.config.bloom = self.config.bloom && tier.bloom();
 
         // cible de rendu : offscreen (natif) ou swapchain (wasm)
         let mut present_tex: Option<SurfaceTexture> = None;
@@ -1609,7 +1612,7 @@ impl Engine {
                 vp,
                 self.config.width as f32,
                 self.config.height as f32,
-                self.config.label_budget.max(if self.focus.is_some() { 160 } else { 0 }),
+                if self.focus.is_some() { self.config.label_budget.min(30) } else { self.config.label_budget },
                 label_proj_scale,
                 self.config.star_scale,
                 self.focus,
@@ -1684,9 +1687,11 @@ impl Engine {
         let mut rc = self.renderer.config;
         rc.width = width;
         rc.height = height;
-        self.renderer.resize(&self.device, rc);
+        rc.render_scale = self.config.render_scale * self.quality.tier.render_scale();
+        rc.bloom = self.config.bloom && self.quality.tier.bloom();
+        self.renderer.sync_config(&self.device, rc);
         if let Some(off) = &mut self.offscreen {
-            *off = Self::make_offscreen(&self.device, width, height, self.config.render_scale);
+            *off = Self::make_offscreen(&self.device, width, height);
         }
         self.renderer.clear_targets(&self.device, &self.queue);
     }
@@ -1696,10 +1701,7 @@ impl Engine {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn read_pixels(&self) -> Option<Vec<u8>> {
         let off = self.offscreen.as_ref()?;
-        let (w, h) = (
-            (self.config.width as f32 * self.renderer.config.render_scale).max(1.0) as u32,
-            (self.config.height as f32 * self.renderer.config.render_scale).max(1.0) as u32,
-        );
+        let (w, h) = (off.tex.width(), off.tex.height());
         let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("readback") });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -1744,10 +1746,7 @@ impl Engine {
     #[cfg(target_arch = "wasm32")]
     pub async fn read_pixels_async(&self) -> Option<Vec<u8>> {
         let off = self.offscreen.as_ref()?;
-        let (w, h) = (
-            (self.config.width as f32 * self.renderer.config.render_scale).max(1.0) as u32,
-            (self.config.height as f32 * self.renderer.config.render_scale).max(1.0) as u32,
-        );
+        let (w, h) = (off.tex.width(), off.tex.height());
         let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("readback") });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
@@ -1930,6 +1929,60 @@ mod headless_tests {
                 100.0 * lum as f32 / total as f32
             );
             assert!(lum > total / 100, "au moins 1% de pixels lumineux (lum={lum}, total={total})");
+        });
+    }
+
+    #[test]
+    fn adaptive_resolution_preserves_black_hole_projection_and_full_output() {
+        if !lavapipe() { return; }
+        unsafe {
+            std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json");
+        }
+        pollster::block_on(async {
+            let config = EngineConfig { auto_quality: false, debug_stage: 1, ..EngineConfig::default() };
+            let mut e = Engine::new_headless(640, 360, config).await.unwrap();
+            for tier in [QualityTier::High, QualityTier::Low, QualityTier::Medium, QualityTier::Ultra, QualityTier::Low, QualityTier::High] {
+                e.quality.tier = tier;
+                e.frame(1.0 / 60.0);
+                let (w, h) = e.renderer.scene_size();
+                assert_eq!((w, h), ((640.0 * tier.render_scale()) as u32, (360.0 * tier.render_scale()) as u32));
+                let g = e.build_globals(640.0 / 360.0, w, h, 1.0 / 60.0);
+                assert_eq!(g.resolution, [w as f32, h as f32]);
+                let stride = (w * 8 + 255) / 256 * 256;
+                let buf = e.device.create_buffer(&BufferDescriptor {
+                    label: Some("black-hole-shadow-regression"),
+                    size: stride as u64 * h as u64,
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut enc = e.device.create_command_encoder(&CommandEncoderDescriptor::default());
+                e.renderer.readback_scene(&e.device, &e.queue, &mut enc, &buf, w, h);
+                e.queue.submit([enc.finish()]);
+                let slice = buf.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(MapMode::Read, move |r| { let _ = tx.send(r); });
+                let _ = e.device.poll(PollType::wait_indefinitely());
+                rx.recv().unwrap().unwrap();
+                let data = slice.get_mapped_range().unwrap();
+                let (mut sx, mut sy, mut count) = (0.0f64, 0.0f64, 0.0f64);
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = (y * stride + x * 8 + 6) as usize;
+                        // Half-float alpha is exactly zero in the capture shadow.
+                        if data[i] == 0 && data[i + 1] == 0 {
+                            sx += x as f64 + 0.5;
+                            sy += y as f64 + 0.5;
+                            count += 1.0;
+                        }
+                    }
+                }
+                assert!(count > 50.0, "no black-hole shadow at {tier:?}");
+                assert!((sx / count - w as f64 / 2.0).abs() < 2.0, "shadow x at {tier:?}");
+                assert!((sy / count - h as f64 / 2.0).abs() < 2.0, "shadow y at {tier:?}");
+                drop(data);
+                buf.unmap();
+                assert_eq!(e.read_pixels().unwrap().len(), 640 * 360 * 4);
+            }
         });
     }
 

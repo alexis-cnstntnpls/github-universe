@@ -290,15 +290,16 @@ fn fs(@builtin(position) frag: vec4<f32>) -> FragOut {
     let w = gu_fbm_warp(sample_ray * 2.6, 2u);
     let dust_lane = smoothstep(0.25, 0.72, w.x);
 
-    // Vue isolée (focus galaxie) : le fond doit s'effacer pour ne laisser
-    // que la communauté ciblée — pas de voile galactique gris derrière.
+    // Isolation applies to data objects, not to the celestial sky.
+    // Keep the decorative stars and reduce only the diffuse Milky Way.
     let focus_on = G.focus.w > 0.5;
-    let focus_dim = select(1.0, 0.045, focus_on);
+    let focus_dim = select(1.0, 0.85, focus_on);
+    let nebula_dim = select(1.0, 0.48, focus_on);
 
     var col = vec3<f32>(0.00010, 0.00012, 0.00020);
     let mw_warm = vec3<f32>(0.022, 0.017, 0.028);
     let mw_cool = vec3<f32>(0.010, 0.018, 0.036);
-    col += mix(mw_cool, mw_warm, w.y) * band * dust_lane * 0.11 * focus_dim;
+    col += mix(mw_cool, mw_warm, w.y) * band * dust_lane * 0.11 * nebula_dim;
 
     // Étoiles de fond : 3 échelles nettes
     let q = G.density;
@@ -310,7 +311,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> FragOut {
     // Météores : visibles en vue générale (view_scale = log10(distance) ≈ 6),
     // éteints dès qu'on zoome (distance < ~10^5) ou en vue isolée.
     let meteor_fade = smoothstep(4.6, 5.4, G.view_scale) * select(1.0, 0.0, focus_on);
-    col += meteors_pass(dir0) * meteor_fade;
+    if (meteor_fade > 0.001) { col += meteors_pass(dir0) * meteor_fade; }
 
     var out_depth = 1.0;
     if (!bh_hidden) {

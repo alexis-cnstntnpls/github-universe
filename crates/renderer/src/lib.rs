@@ -1125,6 +1125,23 @@ impl Renderer {
         queue.submit([enc.finish()]);
     }
 
+    /// Actual physical dimensions of the HDR attachment.
+    pub fn scene_size(&self) -> (u32, u32) {
+        (self.scene_tex.width(), self.scene_tex.height())
+    }
+
+    pub fn sync_config(&mut self, device: &Device, config: RenderConfig) {
+        let desired = (
+            (config.width as f32 * config.render_scale).max(1.0) as u32,
+            (config.height as f32 * config.render_scale).max(1.0) as u32,
+        );
+        if desired != self.scene_size() {
+            self.resize(device, config);
+        } else {
+            self.config = config;
+        }
+    }
+
     pub fn resize(&mut self, device: &Device, config: RenderConfig) {
         self.config = config;
         let (scene_tex, scene_view, depth_tex, depth_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view) =
@@ -1269,6 +1286,7 @@ impl Renderer {
         g: &GlobalsUniform,
         draws: &DrawList,
     ) {
+        debug_assert_eq!(g.resolution, [self.scene_tex.width() as f32, self.scene_tex.height() as f32]);
         self.write_globals(queue, g);
         self.draw_stats = draws.stats();
 
@@ -1397,8 +1415,7 @@ impl Renderer {
 
         // debug stage 8 : blit de bloom[0] ; stage 9 : blit de la scène (après bloom)
         if (stage == 8 || stage == 9) && self.config.bloom {
-            let w0 = (self.config.width as f32 * self.config.render_scale).max(1.0) as u32;
-            let h0 = (self.config.height as f32 * self.config.render_scale).max(1.0) as u32;
+            let (w0, h0) = self.scene_size();
             #[repr(C)]
             #[derive(Clone, Copy, Pod, Zeroable)]
             struct PostU {
@@ -1506,8 +1523,7 @@ impl Renderer {
     }
 
     fn bloom_passes(&mut self, device: &Device, queue: &Queue, encoder: &mut CommandEncoder) {
-        let w0 = (self.config.width as f32 * self.config.render_scale).max(1.0) as u32;
-        let h0 = (self.config.height as f32 * self.config.render_scale).max(1.0) as u32;
+        let (w0, h0) = self.scene_size();
         let mut slot: u32 = 0;
         // bright : scène -> bloom[0]
         record_post_pass(device, queue, encoder, &self.post_bgl, &self.sampler, &self.post_uniform_buf,

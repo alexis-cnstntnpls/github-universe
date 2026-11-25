@@ -24,6 +24,7 @@ export default function Labels({ labels, galaxyFocus = false, onLabelClick }: Pr
   const rect = canvas.getBoundingClientRect();
   const kx = rect.width / canvas.width;
   const ky = rect.height / canvas.height;
+  const obstacles = Array.from(document.querySelectorAll('.panel, .topbar-wrap, .statusbar, .radar')).map(el => el.getBoundingClientRect());
 
   // Check actual approximate text rectangles, not just anchor cells.
   // Keep the engine's priority ordering and avoid overlapping long galaxy names.
@@ -32,13 +33,14 @@ export default function Labels({ labels, galaxyFocus = false, onLabelClick }: Pr
     const x = l.x * kx;
     const y = l.y * ky;
     const galaxy = l.kind === 1;
-    const size = galaxy ? 12 : galaxyFocus ? 13.5 : 11;
-    const w = Math.min(340, l.name.length * size * (galaxy ? 0.76 : 0.61) + 16);
+    const size = galaxy ? 12 : 11;
+    const w = Math.min(galaxyFocus ? 210 : 340, l.name.length * size * (galaxy ? 0.76 : 0.61) + 16);
     const h = size + 9;
     const left = galaxy ? x : x - w / 2;
     const top = galaxy ? y - h / 2 : y - h * 1.4;
     const box: [number, number, number, number] = [left, top, left + w, top + h];
     if (box[0] < 6 || box[1] < 54 || box[2] > rect.width - 6 || box[3] > rect.height - 36) continue;
+    if (obstacles.some(b => box[0] + rect.left < b.right + 5 && box[2] + rect.left > b.left - 5 && box[1] + rect.top < b.bottom + 5 && box[3] + rect.top > b.top - 5)) continue;
     if (placed.some(({box: b}) => box[0] < b[2] + 6 && box[2] + 6 > b[0] && box[1] < b[3] + 4 && box[3] + 4 > b[1])) continue;
     if (placed.some(({l: other}) => other.kind === l.kind && other.id === l.id)) continue;
     placed.push({ l, x, y, box });

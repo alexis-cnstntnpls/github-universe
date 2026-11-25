@@ -98,7 +98,9 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         if (u32(G.focus.w) != u32(gx.gmeta.x)) {
             opacity = 0.0;
         } else {
-            opacity = 0.0;
+            // A subtle resolved galaxy backdrop, fading before we enter its disk.
+            // The real repository stars remain the primary visual layer.
+            opacity = 0.42 * (1.0 - smoothstep(450.0, 1100.0, rpx));
         }
     }
 

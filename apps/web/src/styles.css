@@ -492,3 +492,37 @@ html, body, #root {
 .radar-self { fill: var(--text); }
 .radar-dot { stroke: rgba(0,0,0,0.6); stroke-width: 0.8; }
 .radar-dot.focus { stroke: #fff; stroke-width: 1.4; }
+
+/* Compact galaxy inspector: never inherit the intrinsic width of repo names. */
+.panel.repo-panel {
+  top: 88px; right: 14px; left: auto;
+  width: min(310px, calc(100vw - 28px));
+  max-height: calc(100dvh - 146px);
+  box-sizing: border-box; overflow: auto; overflow-x: hidden;
+  padding: 14px; background: rgba(11, 16, 27, .88);
+  scrollbar-width: thin; scrollbar-color: #35465c transparent;
+}
+.repo-panel .panel-head { display: flex; align-items: flex-start; gap: 9px; }
+.repo-panel .panel-title { min-width: 0; flex: 1; display: block; line-height: 1.35; overflow-wrap: anywhere; }
+.repo-panel .panel-sub { display: block; color: var(--dim); font-size: 11px; font-weight: 400; margin-top: 5px; }
+.repo-panel .galaxy-dot { width: 10px; height: 10px; flex: none; border-radius: 50%; margin-top: 5px; }
+.repo-panel .icon-btn { flex: none; background: transparent; color: var(--dim); border: 0; cursor: pointer; padding: 0 4px; }
+.repo-panel .primary-btn { display: block; width: 100%; padding: 9px 10px; color: var(--text); background: rgba(110,168,255,.13); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
+.repo-panel .primary-btn:disabled { opacity: .45; cursor: default; }
+.repo-panel section { border-top: 1px solid var(--border); margin-top: 13px; padding-top: 11px; }
+.repo-panel h4 { margin: 0 0 7px; font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--dim); }
+.repo-panel .hint { color: var(--dim); font-size: 11px; line-height: 1.45; margin: 5px 0; }
+.repo-panel .lang-list, .repo-panel .repo-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.repo-panel li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; justify-content: space-between; min-width: 0; }
+.repo-panel .link-btn { display: block; min-width: 0; max-width: 100%; text-align: left; border: 0; background: none; color: var(--text); font: inherit; font-size: 12px; cursor: pointer; padding: 3px 0; overflow-wrap: anywhere; }
+.repo-panel .link-btn:hover { color: var(--accent); }
+.repo-panel .lang-name { font-size: 12px; }
+.repo-panel .lang-meta { color: var(--dim); font-size: 10.5px; }
+.repo-panel .repo-list .lang-meta { flex-basis: 100%; }
+.repo-panel .chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.repo-panel .chip { white-space: normal; overflow-wrap: anywhere; font-size: 10.5px; padding: 4px 7px; }
+.labels.focus .label { font-size: 11px; font-weight: 500; max-width: 210px; overflow: hidden; text-overflow: ellipsis; text-shadow: 0 1px 4px #000, 0 0 5px #000; }
+.radar { bottom: 52px; }
+@media (max-width: 600px) {
+  .panel.repo-panel { top: auto; bottom: 52px; max-height: 42dvh; width: min(310px, calc(100vw - 28px)); }
+}
