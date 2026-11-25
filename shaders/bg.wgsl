@@ -102,8 +102,32 @@ fn meteors_pass(ray: vec3<f32>) -> vec3<f32> {
     return col;
 }
 
-const BH_RS: f32 = 55000.0;
-const BH_AXIS: vec3<f32> = vec3<f32>(0.16, 0.86, -0.48);
+const BH_RS: f32 = 98000.0;
+const BH_AXIS: vec3<f32> = vec3<f32>(0.42, 0.32, 0.85);
+fn bh_omega(r_rs: f32) -> f32 {
+    // ^1.5 sans pow : arithmétique pure (pas d'intrinsèque suspect)
+    let a = r_rs + 0.32;
+    return 1.7 / (a * sqrt(a));
+}
+
+/// Trois amas de plasma orbitaux — le pouls ANIMÉ du disque (aucun FBM,
+/// coût négligeable, vitesses képlériennes différentes : jamais figé).
+fn bh_hotspots(ang: f32, r_rs: f32, time: f32) -> f32 {
+    // variables UNROLLED : un let par amas, aucune réassignation
+    let r1 = 3.12 + 0.10 * sin(time * 0.05);
+    let da1 = ang - (time * bh_omega(r1) * 0.85 + 0.7);
+    let dr1 = r_rs - r1;
+    let g1 = exp(-(da1 * da1) * 2.381) * exp(-(dr1 * dr1) * 3.333);
+    let r2 = 3.90 + 0.12 * sin(time * 0.037 + 2.1);
+    let da2 = ang - (time * bh_omega(r2) * 0.85 + 2.4);
+    let dr2 = r_rs - r2;
+    let g2 = exp(-(da2 * da2) * 1.111) * exp(-(dr2 * dr2) * 2.222);
+    let r3 = 4.80 + 0.09 * sin(time * 0.026 + 4.4);
+    let da3 = ang - (time * bh_omega(r3) * 0.85 + 4.6);
+    let dr3 = r_rs - r3;
+    let g3 = exp(-(da3 * da3) * 0.714) * exp(-(dr3 * dr3) * 1.667);
+    return 2.0 * g1 + 1.45 * g2 + 1.05 * g3;
+}
 
 /// Évalue le plasma du disque d'accrétion à un point `p_world` (sans seuil dur).
 fn bh_plasma(p_world: vec3<f32>, cam: vec3<f32>, time: f32, boost: f32) -> vec3<f32> {
@@ -121,8 +145,8 @@ fn bh_plasma(p_world: vec3<f32>, cam: vec3<f32>, time: f32, boost: f32) -> vec3<
     let y = dot(p_world, v);
     let ang = atan2(y, x);
 
-    // Rotation képlérienne différentielle
-    let omega = 1.7 * pow(1.0 / (r_rs + 0.32), 1.5);
+    // Rotation képlérienne différentielle + bras spiraux traînants
+    let omega = bh_omega(r_rs);
     let phase = ang - time * omega;
     let q = vec3<f32>(cos(phase), sin(phase), r_rs * 0.48);
     let drift = vec3<f32>(0.0, 0.0, time * 0.18);
@@ -133,7 +157,8 @@ fn bh_plasma(p_world: vec3<f32>, cam: vec3<f32>, time: f32, boost: f32) -> vec3<
 
     let density = smoothstep(0.28, 0.88, flow * 0.65 + streaks * 0.35) * rings;
     let x01 = clamp((r_rs - 2.6) / 4.8, 0.0, 1.0);
-    let heat = 1.0 - x01;
+    let hotp = bh_hotspots(ang, r_rs, time); // ≠ `hot` (couleur blanc-chaud) — redéclaration interdite
+    let heat = clamp(1.0 - x01 + 0.38 * hotp, 0.0, 1.35);
 
     // Gradient thermique réaliste : blanc-or interne → ambre → rouge profond
     let cool = vec3<f32>(0.78, 0.22, 0.05);
@@ -145,12 +170,12 @@ fn bh_plasma(p_world: vec3<f32>, cam: vec3<f32>, time: f32, boost: f32) -> vec3<
     // Beaming Doppler relativiste
     let vel = normalize(cross(n, p_world + n * 1e-3));
     let to_cam = normalize(cam - p_world);
-    let beta = dot(vel, to_cam) * 0.48;
+    let beta = dot(vel, to_cam) * 0.55;
     let doppler = clamp(1.0 / (1.0 - beta), 0.55, 1.85);
     let doppler_tint = mix(tint, vec3<f32>(0.88, 0.94, 1.0), clamp((doppler - 1.0) * 0.45, 0.0, 0.45));
 
     let grav_shift = sqrt(max(1.0 - 1.5 / max(r_rs, 1.6), 0.1));
-    let emit = (0.14 + 1.25 * density) * radial_env * (0.45 + 0.85 * heat) * boost;
+    let emit = (0.14 + 1.25 * (density + 0.55 * hotp * radial_env)) * radial_env * (0.45 + 0.85 * heat) * boost;
     return doppler_tint * emit * doppler * doppler * grav_shift * 0.52;
 }
 

@@ -504,6 +504,34 @@ export default function App() {
           await runFrames(30);
         };
 
+        // 0. INSTRUMENTATION MOUVEMENT (motion=1) : le vsync plafonne le
+        //    FPS mesuré sur caméra statique — les creux n'apparaissent qu'en
+        //    mouvement pendant le streaming de tuiles. Rotation continue 4 s,
+        //    relevé min/médiane par frame réelle.
+        if (location.search.includes('motion=1')) {
+          const fps: number[] = [];
+          const t0 = performance.now();
+          const rr0 = canvas.getBoundingClientRect();
+          let cx0 = rr0.left + rr0.width / 2;
+          const cy0 = rr0.top + rr0.height / 2;
+          canvas.dispatchEvent(new MouseEvent('mousedown', { clientX: cx0, clientY: cy0, button: 0, bubbles: true }));
+          while (performance.now() - t0 < 4000) {
+            cx0 += 3.2;
+            canvas.dispatchEvent(new MouseEvent('mousemove', { clientX: cx0, clientY: cy0, bubbles: true }));
+            await new Promise((r) => requestAnimationFrame(r));
+            const st = gu.stats();
+            if (st?.fps) fps.push(st.fps);
+          }
+          canvas.dispatchEvent(new MouseEvent('mouseup', { clientX: cx0, clientY: cy0, button: 0, bubbles: true }));
+          fps.sort((a, b) => a - b);
+          await post({
+            step: 'motion',
+            min: fps[0] ?? -1,
+            med: fps[Math.floor(fps.length / 2)] ?? -1,
+            samples: fps.length,
+          });
+        }
+
         const fast = location.search.includes('fast=1');
         // 1. vue atlas initiale (ce que voit l'utilisateur au chargement)
         await runFrames(60);
@@ -567,6 +595,20 @@ export default function App() {
         app.flyToPos(0, 0, 0, 1.6e6);
         await waitTravel(1800);
         await snap('09-back-to-universe');
+        }
+        // 8bis. TROU NOIR DÉDIÉ (bh=1) : deux échelles pour itérer le visuel
+        //       (mid : disque entier ; close : ombre + anneau photonique).
+        if (location.search.includes('bh=1')) {
+          app.flyToPos(0, 0, 0, 1.1e6);
+          await waitTravel();
+          await runFrames(40);
+          await snap('10-bh-mid');
+          app.flyToPos(0, 0, 0, 6.2e5);
+          await waitTravel();
+          await runFrames(40);
+          await snap('11-bh-close');
+          app.flyToPos(0, 0, 0, 1.35e6);
+          await waitTravel();
         }
         await post({ step: 'shots-done' });
         document.title = 'SHOTS DONE';
