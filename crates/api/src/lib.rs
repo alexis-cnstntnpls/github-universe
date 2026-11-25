@@ -477,7 +477,18 @@ fn r2id(r: &sqlx::postgres::PgRow) -> i32 { r.get("id") }
 // ---------------------------------------------------------------------------
 
 async fn galaxies(State(st): State<AppState>) -> Result<Json<Vec<GalaxyInfo>>, StatusCode> {
-    let rows = sqlx::query("SELECT id, name, keywords, color, center, radius, shape, repo_count, basis_u, basis_v, basis_n FROM communities ORDER BY repo_count DESC")
+    // activité réelle de la galaxie = max des activity_score de ses repos
+    // positionnés (fenêtres ancrées sur la dernière heure archivée, voir
+    // run_score) — jamais une valeur fictive
+    let rows = sqlx::query(
+        r#"SELECT c.id, c.name, c.keywords, c.color, c.center, c.radius, c.shape, c.repo_count,
+                  c.basis_u, c.basis_v, c.basis_n,
+                  COALESCE(MAX(r.activity_score), 0.0) AS activity
+           FROM communities c
+           LEFT JOIN repos r ON r.community_id = c.id AND r.pos IS NOT NULL AND r.activity_score IS NOT NULL
+           GROUP BY c.id
+           ORDER BY c.repo_count DESC"#,
+    )
         .fetch_all(&st.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -505,7 +516,7 @@ async fn galaxies(State(st): State<AppState>) -> Result<Json<Vec<GalaxyInfo>>, S
             radius: r.get("radius"),
             count: r.get::<i32, _>("repo_count") as u64,
             shape,
-            activity: 0.0,
+            activity: r.get::<f64, _>("activity") as f32,
             basis: [
                 r.get::<Vec<f64>, _>("basis_u").try_into().unwrap_or([1.0, 0.0, 0.0]),
                 r.get::<Vec<f64>, _>("basis_v").try_into().unwrap_or([0.0, 0.0, 1.0]),
@@ -590,7 +601,7 @@ async fn region(State(st): State<AppState>, Query(q): Query<RegionQuery>) -> Res
 /// étoiles si le nœud est assez profond et peu peuplé ; liens en profondeur.
 pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<RegionTile>, sqlx::Error> {
     let node = sqlx::query(
-        "SELECT code, depth, anchor, half_size, count, centroid FROM nodes WHERE code = $1 AND depth = $2",
+        "SELECT code, depth, anchor, half_size, count, centroid, activity FROM nodes WHERE code = $1 AND depth = $2",
     )
     .bind(code as i64)
     .bind(depth as i16)
@@ -621,7 +632,7 @@ pub async fn build_region(pool: &PgPool, depth: u8, code: u64) -> Result<Option<
             ],
             size: (half * 2.0) as f32,
             color: 0x8899bbff,
-            activity: 0.0,
+            activity: node.get::<Option<f32>, _>("activity").unwrap_or(0.0),
             flags: 0,
             _pad: [0; 3],
         });
