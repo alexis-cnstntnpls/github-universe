@@ -71,7 +71,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let clip = G.view_proj * vec4<f32>(world, 1.0);
     let size_world = a.centroid_size.w * (0.36 + (1.0 - T.params.x) * 0.12);
     var out: VOut;
-    if (clip.w <= 0.01) {
+    if (clip.w <= 0.01 || (a.flags & 128u) != 0u) {
         out.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
         out.uv = c;
         out.color = vec4<f32>(0.0);
