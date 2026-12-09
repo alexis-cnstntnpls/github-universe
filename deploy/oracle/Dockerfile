@@ -10,10 +10,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && cp target/release/gu-api-server target/release/gu-ingest /out/
 
 FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 gu
+# reqwest/rustls vérifie TLS avec les certificats du système : indispensables
+# pour joindre GitHub et GH Archive.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --uid 10001 gu
 COPY --from=build /out/ /usr/local/bin/
 USER gu
-# TLS sortant via rustls + racines webpki embarquées : pas de ca-certificates requis.
 ENV GU_ADDR=0.0.0.0:8080 RUST_LOG=info
 EXPOSE 8080
 CMD ["gu-api-server"]

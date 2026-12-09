@@ -8,16 +8,18 @@ dump="$(mktemp --suffix=.dump)"
 trap 'rm -f "$dump"' EXIT
 
 echo "→ export local (format compressé)…"
-PGPASSWORD="${LOCAL_PGPASSWORD:-gu-universe}" pg_dump -h 127.0.0.1 -U gu -d github_universe \
-  --format=custom --compress=9 --no-owner --no-privileges -f "$dump"
+# pg_dump du conteneur local (même version majeure que la VM : postgres:16).
+# Un pg_dump hôte plus récent produit un format illisible par pg_restore 16.
+docker exec "${LOCAL_PG_CONTAINER:-gu-pg}" pg_dump -U gu -d github_universe \
+  --format=custom --compress=9 --no-owner --no-privileges > "$dump"
 ls -lh "$dump"
 
 echo "→ envoi vers $target…"
 scp -q "$dump" "$target:/tmp/github_universe.dump"
 
 echo "→ restauration distante…"
-ssh "$target" "cd '$remote_dir/deploy/oracle' && \
-  docker compose stop api sync && \
-  docker compose exec -T db pg_restore -U gu -d github_universe --clean --if-exists --no-owner < /tmp/github_universe.dump; \
-  rm -f /tmp/github_universe.dump && docker compose start api sync"
+ssh "$target" "set -e; cd '$remote_dir/deploy/oracle'; \
+  docker compose stop api sync; \
+  docker compose exec -T db pg_restore -U gu -d github_universe --clean --if-exists --no-owner --exit-on-error < /tmp/github_universe.dump; \
+  rm -f /tmp/github_universe.dump; docker compose up -d api sync"
 echo "✓ base distante à jour"
