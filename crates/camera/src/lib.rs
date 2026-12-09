@@ -40,15 +40,10 @@ pub struct InputState {
     pub pan_dy: f32,
 }
 
-/// Distance d'accueil : ASSEZ PROCHE pour que le trou noir central domine la
-/// composition (~95 px d'ombre, disque d'accrétion ~280 px) et ASSEZ À
-/// L'INTÉRIEUR de la coquille des étoiles de galaxies (~0.9-1.3 u·1e6) pour
-/// qu'aucune étoile ne puisse s'intercaler ENTRE la caméra et le trou noir :
-/// au-delà (~2.2e6), une étoile de la coquille tombait statistiquement dans
-/// la colonne de visée — son bloom recouvrait l'ombre (« le trou noir se
-/// barre du centre »). À cette distance, les étoiles de la coquille sont soit
-/// derrière la caméra, soit rejetées par le test de profondeur dans l'ombre.
-pub const HOME_DISTANCE: f64 = 1.35e6;
+/// Distance d'accueil : limite maximale du zoom atlas. Le premier écran cadre
+/// ainsi toute la coquille galactique et laisse immédiatement apparaître la
+/// structure globale de l'univers, sans demander un scroll à l'utilisateur.
+pub const HOME_DISTANCE: f64 = gu_spatial::UNIVERSE_HALF_EXTENT * 2.0;
 /// Beyond this orbit radius a zoom-out is an explicit return to the global atlas.
 pub const GLOBAL_ATLAS_DISTANCE: f64 = 2.0e6;
 const GLOBAL_BLEND_START: f64 = 1.0e6;
@@ -185,7 +180,14 @@ impl Default for CameraRig {
         let free = FreeState::default();
         let pos = atlas.position();
         let quat = orientation_quat(atlas.yaw, atlas.pitch);
-        Self { mode: CameraMode::Atlas, atlas, free, transition: None, pos, quat }
+        Self {
+            mode: CameraMode::Atlas,
+            atlas,
+            free,
+            transition: None,
+            pos,
+            quat,
+        }
     }
 }
 
@@ -248,7 +250,10 @@ impl CameraRig {
         let b = b / b.w.max(1e-12);
         // a et b sont déjà exprimés en coordonnées relatives caméra (monde - pos)
         let dir_rel = (b - a).truncate().normalize();
-        Ray::new(self.pos, DVec3::new(dir_rel.x as f64, dir_rel.y as f64, dir_rel.z as f64))
+        Ray::new(
+            self.pos,
+            DVec3::new(dir_rel.x as f64, dir_rel.y as f64, dir_rel.z as f64),
+        )
     }
 
     /// Bascule de mode en conservant position et orientation.
@@ -395,11 +400,15 @@ impl CameraRig {
 
     /// Voyage cinématique vers `target` (mode Atlas : orbite autour à `approach_dist`).
     pub fn fly_to(&mut self, target: DVec3, approach_dist: f64) {
-        let dur = (0.9 + (self.pos.distance(target).max(1.0)).log10().max(0.0) * 0.35)
-            .clamp(1.0, 3.2);
+        let dur =
+            (0.9 + (self.pos.distance(target).max(1.0)).log10().max(0.0) * 0.35).clamp(1.0, 3.2);
         let to_quat = {
             let delta = target - self.pos;
-            let dir = if delta.length_squared() > 1e-12 { delta.normalize() } else { self.forward() };
+            let dir = if delta.length_squared() > 1e-12 {
+                delta.normalize()
+            } else {
+                self.forward()
+            };
             let (yaw, pitch) = dir_to_yaw_pitch(dir);
             orientation_quat(yaw, pitch)
         };
@@ -445,6 +454,36 @@ impl CameraRig {
         }
     }
 
+    /// Voyage Atlas avec angle d'arrivée explicite. Sert aux objets plans
+    /// (galaxies) pour éviter une arrivée aléatoire exactement par la tranche.
+    /// En mode libre, conserve le comportement de `fly_to`.
+    pub fn fly_to_oriented(&mut self, target: DVec3, approach_dist: f64, view_direction: DVec3) {
+        if self.mode != CameraMode::Atlas || view_direction.length_squared() < 1e-12 {
+            self.fly_to(target, approach_dist);
+            return;
+        }
+        let direction = view_direction.normalize();
+        let (yaw, pitch) = dir_to_yaw_pitch(direction);
+        let to_quat = orientation_quat(yaw, pitch);
+        let distance = approach_dist.clamp(0.5, gu_spatial::UNIVERSE_HALF_EXTENT * 2.0);
+        let duration =
+            (0.9 + self.pos.distance(target).max(1.0).log10().max(0.0) * 0.35).clamp(1.0, 3.2);
+        self.transition = Some(Transition {
+            t: 0.0,
+            duration,
+            from_pos: self.pos,
+            from_quat: self.quat,
+            from_target: self.atlas.target,
+            from_log_dist: self.atlas.log_dist,
+            to_pos: target - direction * distance,
+            to_quat,
+            to_target: target,
+            to_log_dist: distance.ln(),
+            to_mode: self.mode,
+            kind: TransitionKind::FlyTo,
+        });
+    }
+
     /// Avance la simulation caméra. `dt` en secondes.
     pub fn update(&mut self, dt: f32, input: &InputState) {
         let dt = dt as f64;
@@ -452,10 +491,15 @@ impl CameraRig {
             return;
         }
         // Any deliberate camera input cancels a flight before processing it.
-        if self.transition.is_some() && (input.wheel != 0.0 || input.look_dx != 0.0
-            || input.look_dy != 0.0 || input.pan_dx != 0.0 || input.pan_dy != 0.0
-            || (self.mode == CameraMode::Free && (input.move_fwd != 0.0
-                || input.move_strafe != 0.0 || input.move_up != 0.0))) {
+        if self.transition.is_some()
+            && (input.wheel != 0.0
+                || input.look_dx != 0.0
+                || input.look_dy != 0.0
+                || input.pan_dx != 0.0
+                || input.pan_dy != 0.0
+                || (self.mode == CameraMode::Free
+                    && (input.move_fwd != 0.0 || input.move_strafe != 0.0 || input.move_up != 0.0)))
+        {
             self.interrupt_travel();
         }
         // 1. transition en cours
@@ -468,12 +512,16 @@ impl CameraRig {
                 // approche douce à travers 5 ordres de grandeur sans téléportation.
                 self.atlas.target = tr.from_target.lerp(tr.to_target, k);
                 self.atlas.log_dist = tr.from_log_dist + (tr.to_log_dist - tr.from_log_dist) * k;
+                let (yaw, pitch) = quat_to_yaw_pitch(self.quat);
+                self.atlas.yaw = yaw;
+                self.atlas.pitch = pitch;
                 self.pos = self.atlas.position();
             } else {
                 self.pos = tr.from_pos.lerp(tr.to_pos, k);
                 if self.mode == CameraMode::Atlas {
                     self.atlas.target = tr.from_target.lerp(tr.to_target, k);
-                    self.atlas.log_dist = tr.from_log_dist + (tr.to_log_dist - tr.from_log_dist) * k;
+                    self.atlas.log_dist =
+                        tr.from_log_dist + (tr.to_log_dist - tr.from_log_dist) * k;
                 }
             }
             if tr.t >= tr.duration {
@@ -482,6 +530,9 @@ impl CameraRig {
                 if self.mode == CameraMode::Atlas {
                     self.atlas.target = tr.to_target;
                     self.atlas.log_dist = tr.to_log_dist;
+                    let (yaw, pitch) = quat_to_yaw_pitch(tr.to_quat);
+                    self.atlas.yaw = yaw;
+                    self.atlas.pitch = pitch;
                 } else {
                     self.free.pos = tr.to_pos;
                     let (yaw, pitch) = quat_to_yaw_pitch(tr.to_quat);
@@ -499,8 +550,8 @@ impl CameraRig {
             CameraMode::Atlas => {
                 let sens = 0.0035;
                 self.atlas.yaw -= input.look_dx as f64 * sens;
-                self.atlas.pitch = (self.atlas.pitch + input.look_dy as f64 * sens)
-                    .clamp(-1.55, 1.55);
+                self.atlas.pitch =
+                    (self.atlas.pitch + input.look_dy as f64 * sens).clamp(-1.55, 1.55);
                 if input.wheel != 0.0 {
                     let before = self.atlas.distance();
                     self.atlas.log_dist += input.wheel as f64 * 0.35;
@@ -509,13 +560,18 @@ impl CameraRig {
                     // Zoom-out, not elapsed wall time, determines the return to the origin.
                     // The ratio telescopes across wheel events; fast and slow scrolls agree.
                     if input.wheel > 0.0 {
-                        let remaining = |d: f64| 1.0 - smootherstep(
-                            (d - GLOBAL_BLEND_START) / (GLOBAL_ATLAS_DISTANCE - GLOBAL_BLEND_START));
+                        let remaining = |d: f64| {
+                            1.0 - smootherstep(
+                                (d - GLOBAL_BLEND_START)
+                                    / (GLOBAL_ATLAS_DISTANCE - GLOBAL_BLEND_START),
+                            )
+                        };
                         if after >= GLOBAL_ATLAS_DISTANCE {
                             self.atlas.target = DVec3::ZERO;
                         } else if after > GLOBAL_BLEND_START {
                             let old = remaining(before);
-                            self.atlas.target *= (remaining(after) / old.max(1e-12)).clamp(0.0, 1.0);
+                            self.atlas.target *=
+                                (remaining(after) / old.max(1e-12)).clamp(0.0, 1.0);
                         }
                     }
                 }
@@ -524,7 +580,8 @@ impl CameraRig {
                     let right = self.atlas.direction().cross(DVec3::Y).normalize_or_zero();
                     let upv = right.cross(self.atlas.direction()).normalize_or_zero();
                     let k = d * 0.0016;
-                    self.atlas.target += (-right * input.pan_dx as f64 + upv * input.pan_dy as f64) * k;
+                    self.atlas.target +=
+                        (-right * input.pan_dx as f64 + upv * input.pan_dy as f64) * k;
                 }
                 self.pos = self.atlas.position();
                 self.quat = orientation_quat(self.atlas.yaw, self.atlas.pitch);
@@ -543,7 +600,11 @@ impl CameraRig {
                 let wish = fwd * input.move_fwd as f64
                     + right * input.move_strafe as f64
                     + up * input.move_up as f64;
-                let wish = if wish.length_squared() > 1e-12 { wish.normalize() } else { DVec3::ZERO };
+                let wish = if wish.length_squared() > 1e-12 {
+                    wish.normalize()
+                } else {
+                    DVec3::ZERO
+                };
                 let max_speed = st.max_speed() * if input.boost { 6.0 } else { 1.0 };
                 // accélération progressive (constante de temps ~0.35s) + décélération fluide
                 let tau = 0.35;
@@ -612,7 +673,13 @@ mod tests {
 
     #[test]
     fn atlas_position_matches_formula() {
-        let a = AtlasState { target: DVec3::new(10.0, 20.0, 30.0), yaw: 0.3, pitch: -0.2, log_dist: 5.0f64.ln(), fov_y: 1.0 };
+        let a = AtlasState {
+            target: DVec3::new(10.0, 20.0, 30.0),
+            yaw: 0.3,
+            pitch: -0.2,
+            log_dist: 5.0f64.ln(),
+            fov_y: 1.0,
+        };
         let pos = a.position();
         let d = (pos - a.target).length();
         assert!((d - 5.0).abs() < 1e-9);
@@ -634,7 +701,9 @@ mod tests {
         rig.atlas.log_dist = 50_000f64.ln();
         rig.update(0.016, &InputState::default());
         // dézoome par crans (12 crans de molette, espacés, comme un scroll réel)
-        let mut input = InputState { ..Default::default() };
+        let mut input = InputState {
+            ..Default::default()
+        };
         for _ in 0..12 {
             input.wheel = 1.0; // UN cran de molette, puis pause (scroll réel)
             rig.update(1.0 / 60.0, &input);
@@ -673,7 +742,13 @@ mod tests {
             rig.atlas.yaw = yaw;
             rig.atlas.pitch = pitch;
             rig.atlas.set_distance(1.1e6);
-            rig.update(1.0 / 60.0, &InputState { wheel: 2.0, ..Default::default() });
+            rig.update(
+                1.0 / 60.0,
+                &InputState {
+                    wheel: 2.0,
+                    ..Default::default()
+                },
+            );
             assert_eq!(rig.atlas.target, DVec3::ZERO);
             let clip = rig.view_proj(16.0 / 9.0) * (-rig.position()).as_vec3().extend(1.0);
             assert!(clip.w > 0.0);
@@ -687,7 +762,13 @@ mod tests {
         let mut rig = CameraRig::new();
         rig.fly_to(DVec3::new(500_000.0, 200_000.0, 300_000.0), 100.0);
         rig.update(0.1, &InputState::default());
-        rig.update(0.016, &InputState { wheel: 3.0, ..Default::default() });
+        rig.update(
+            0.016,
+            &InputState {
+                wheel: 3.0,
+                ..Default::default()
+            },
+        );
         assert!(rig.transition.is_none());
         assert_eq!(rig.atlas.target, DVec3::ZERO);
     }
@@ -698,9 +779,21 @@ mod tests {
         a.atlas.target = DVec3::new(600_000.0, -150_000.0, 450_000.0);
         a.atlas.set_distance(1.1e6);
         let mut b = a.clone();
-        a.update(1.0 / 60.0, &InputState { wheel: 1.0, ..Default::default() });
+        a.update(
+            1.0 / 60.0,
+            &InputState {
+                wheel: 1.0,
+                ..Default::default()
+            },
+        );
         for _ in 0..10 {
-            b.update(1.0 / 60.0, &InputState { wheel: 0.1, ..Default::default() });
+            b.update(
+                1.0 / 60.0,
+                &InputState {
+                    wheel: 0.1,
+                    ..Default::default()
+                },
+            );
             b.update(0.1, &InputState::default());
         }
         assert!((a.atlas.target - b.atlas.target).length() < 1.0);
@@ -719,7 +812,10 @@ mod tests {
         assert_eq!(rig.mode, CameraMode::Free);
         assert!((rig.position() - p0).length() < 1e-6);
         let f1 = rig.forward();
-        assert!((f1 - f0).length() < 1e-3, "orientation conservée: {f0:?} vs {f1:?}");
+        assert!(
+            (f1 - f0).length() < 1e-3,
+            "orientation conservée: {f0:?} vs {f1:?}"
+        );
     }
 
     #[test]
@@ -728,14 +824,21 @@ mod tests {
         rig.set_mode(CameraMode::Free);
         rig.update(10.0, &InputState::default());
         let p0 = rig.position();
-        let input = InputState { move_fwd: 1.0, ..Default::default() };
+        let input = InputState {
+            move_fwd: 1.0,
+            ..Default::default()
+        };
         for _ in 0..120 {
             rig.update(1.0 / 60.0, &input);
         }
         let moved = (rig.position() - p0).length();
         assert!(moved > 1.0, "la caméra a avancé de {moved}");
         let v = rig.free.vel.length();
-        assert!(v > 0.5 * rig.free.max_speed(), "vitesse atteinte {v} / max {}", rig.free.max_speed());
+        assert!(
+            v > 0.5 * rig.free.max_speed(),
+            "vitesse atteinte {v} / max {}",
+            rig.free.max_speed()
+        );
         // relâche : décélération
         for _ in 0..600 {
             rig.update(1.0 / 60.0, &InputState::default());
@@ -793,6 +896,9 @@ mod tests {
         let py = (1.0 - (p.y * 0.5 + 0.5)) * 1080.0;
         let ray = rig.picking_ray(px, py, 1920.0, 1080.0);
         let cos = ray.angular_cos_to(rig.position() + DVec3::from(rel) * 1.0);
-        assert!(cos > 0.999999, "rayon passe par le point projeté (cos={cos})");
+        assert!(
+            cos > 0.999999,
+            "rayon passe par le point projeté (cos={cos})"
+        );
     }
 }

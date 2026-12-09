@@ -5,7 +5,7 @@ Tous les shaders sont dans `shaders/` et écrits spécifiquement pour GitHub Uni
 ## Ordre des passes (par frame)
 
 ```
-1. clear targets (scène HDR Rgba16Float + 4 niveaux de bloom + mips LDR)
+1. clear targets (scène HDR Rgba16Float + 2 niveaux de bloom + cible LDR)
 2. passe scène (target Rgba16Float, profondeur) :
    a. fond spatial procédural (bg.wgsl) — fullscreen triangle, champ d'étoiles profond
       (hash 3D multi-octaves), poussière, vignette douce
@@ -16,7 +16,7 @@ Tous les shaders sont dans `shaders/` et écrits spécifiquement pour GitHub Uni
       scintillement, pulsation d'activité, clamps anti-NaN
 3. post-traitement (post.wgsl) :
    a. bright pass (soft-knee) → bloom[0]
-   b. bloom : blur H/V chaîné sur 4 niveaux (downsample + blur 9 taps)
+   b. bloom : blur H/V chaîné sur 2 niveaux (downsample + blur 9 taps)
    c. composite → surface finale Bgra8 : ACES tonemap, gamma, vignette, dither,
       ajout du bloom, assainissement NaN
 ```
@@ -75,13 +75,13 @@ grain temporel. Les couleurs choisies évitent les néons saturés.
   déformation pendant la rotation). Deux échelles (grille 52 et 190).
 - **Météores** : 16 couloirs célestes fixes calculés CPU (`engine::meteor_lanes`,
   SplitMix64 déterministe) écrits chaque frame dans un storage buffer
-  (`renderer::MeteorGpu`). Cycle 6–10 s, tir visible 2–3 s, arc de grand cercle
-  0.10–0.18 rad, QUEUE 0.05–0.09 rad, largeur ultra-fine 0.0009–0.0016 rad
+  (`renderer::MeteorGpu`). Cycle 12–20 s, tir visible 0,9–1,4 s, arc de grand cercle
+  0,12–0,22 rad, queue 0,06–0,11 rad, largeur ultra-fine 0,0005–0,0009 rad
   avec **compensation d'énergie sous-pixel** (`intensity ∝ w/pixel`) : une
   traînée plus fine qu'un pixel garde son énergie, pas sa taille → traits fins
   et nets, jamais boudinés.
-- **Trou noir** (centre de l'univers, Rs = 55000 — présence visuelle ~2×
-  plus grande qu'avant, ombre ~45 px + plasma ~100 px à la vue initiale) : ombre de capture à
+- **Trou noir** (centre de l'univers, Rs = 62000 — ombre ~50 px à la vue
+  initiale, disque étendu mais vu presque par la tranche) : ombre de capture à
   b < 2.598 Rs (sphère de photons, Schwarzschild) ; LENTILLE : le rayon de
   fond est dévié vers le centre avant d'échantillonner bande/étoiles
   (α = 2 Rs/b, cap 1.9, × 0.62) donc le ciel s'écarte du centre à l'approche ;

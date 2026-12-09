@@ -1,0 +1,15 @@
+[Unit]
+Description=GitHub Universe — synchronisation continue des données GitHub
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/github-universe
+EnvironmentFile=%h/.config/github-universe/env
+# Un cycle par heure : GH Archive (fenêtre glissante 30 j) → scores →
+# enrichissement REST borné → layout si de nouveaux repos sont apparus.
+ExecStart=%h/github-universe/target/release/gu-ingest sync --days 30 --max-search 10 --every 3600
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=default.target

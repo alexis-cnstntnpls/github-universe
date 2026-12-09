@@ -52,9 +52,23 @@ pub struct SearchPage {
 
 impl SearchItem {
     fn into_hit(self) -> SearchHitRaw {
-        let owner_login = self.owner.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let owner_avatar = self.owner.get("avatar_url").and_then(|v| v.as_str()).map(|s| s.to_string());
-        let license = self.license.as_ref().and_then(|l| l.get("spdx_id")).and_then(|v| v.as_str()).map(|s| s.to_string());
+        let owner_login = self
+            .owner
+            .get("login")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let owner_avatar = self
+            .owner
+            .get("avatar_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let license = self
+            .license
+            .as_ref()
+            .and_then(|l| l.get("spdx_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         SearchHitRaw {
             id: self.id,
             full_name: self.full_name,
@@ -142,14 +156,19 @@ impl GitHubClient {
     }
 
     fn search_delay(&self) -> Duration {
-        if self.token.is_some() { Duration::from_secs(2) } else { Duration::from_secs(7) } // 10/min marge
+        if self.token.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(7)
+        } // 10/min marge
     }
-
 
     async fn core_get<T: for<'de> Deserialize<'de>>(&mut self, url: &str) -> Result<Option<T>> {
         // rate limit core : 60/h sans token
         if self.core_remaining == 0 {
-            let wait = self.core_reset.saturating_duration_since(std::time::Instant::now());
+            let wait = self
+                .core_reset
+                .saturating_duration_since(std::time::Instant::now());
             if wait > Duration::ZERO {
                 tracing::warn!("rate limit core atteint, attente {:?}", wait);
                 tokio::time::sleep(wait).await;
@@ -204,7 +223,9 @@ impl GitHubClient {
             per_page.min(100),
         );
         for _ in 0..3 {
-            let gate_wait = self.search_gate.saturating_duration_since(std::time::Instant::now());
+            let gate_wait = self
+                .search_gate
+                .saturating_duration_since(std::time::Instant::now());
             if gate_wait > Duration::ZERO {
                 tokio::time::sleep(gate_wait).await;
             }
@@ -214,7 +235,9 @@ impl GitHubClient {
             // limite primaire (429) ou secondaire (403 abuse) : attente
             // honnête via Retry-After / minute de sécurité, avec extrait du
             // corps pour le diagnostic (aucune erreur avalée silencieusement)
-            if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status == reqwest::StatusCode::FORBIDDEN {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
                 let retry_after = resp
                     .headers()
                     .get("Retry-After")
@@ -223,7 +246,9 @@ impl GitHubClient {
                 let body = resp.text().await.unwrap_or_default();
                 let message = body.chars().take(200).collect::<String>();
                 let wait = Duration::from_secs(retry_after.unwrap_or(60).clamp(1, 300));
-                tracing::warn!("search {status} (retry-after={retry_after:?}) attente {wait:?} — {message}");
+                tracing::warn!(
+                    "search {status} (retry-after={retry_after:?}) attente {wait:?} — {message}"
+                );
                 tokio::time::sleep(wait).await;
                 self.search_gate = std::time::Instant::now() + self.search_delay();
                 continue;
@@ -231,7 +256,10 @@ impl GitHubClient {
             let resp = resp.error_for_status().with_context(|| url.clone())?;
             let sr: SearchResponse = resp.json().await?;
             let items = sr.items.into_iter().map(SearchItem::into_hit).collect();
-            return Ok(SearchPage { total_count: sr.total_count, items });
+            return Ok(SearchPage {
+                total_count: sr.total_count,
+                items,
+            });
         }
         anyhow::bail!("rate limit search persistant sur {query:?}");
     }
@@ -242,7 +270,9 @@ impl GitHubClient {
         let per_page = 100usize.min(max.max(1));
         let mut page = 1u32;
         while out.len() < max {
-            let res = self.search_repositories("stars:%3E1000", "stars", "desc", per_page, page).await?;
+            let res = self
+                .search_repositories("stars:%3E1000", "stars", "desc", per_page, page)
+                .await?;
             if res.items.is_empty() {
                 break;
             }
@@ -282,10 +312,26 @@ impl GitHubClient {
             owner: serde_json::Value,
         }
         let url = format!("https://api.github.com/repos/{full_name}");
-        let Some(raw) = self.core_get::<Raw>(&url).await? else { return Ok(None) };
-        let owner_login = raw.owner.get("login").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let owner_avatar = raw.owner.get("avatar_url").and_then(|v| v.as_str()).map(|s| s.to_string());
-        let license = raw.license.as_ref().and_then(|l| l.get("spdx_id")).and_then(|v| v.as_str()).map(|s| s.to_string());
+        let Some(raw) = self.core_get::<Raw>(&url).await? else {
+            return Ok(None);
+        };
+        let owner_login = raw
+            .owner
+            .get("login")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let owner_avatar = raw
+            .owner
+            .get("avatar_url")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let license = raw
+            .license
+            .as_ref()
+            .and_then(|l| l.get("spdx_id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
         let meta = RepoMeta {
             id: raw.id,
             name: raw.name,
@@ -316,9 +362,15 @@ impl GitHubClient {
     /// décrémente la reserve core et s'arrête poliment sur 403/429
     /// (retourne None : l'appelant compte les non-réussites, aucune donnée
     /// inventée).
-    pub async fn fetch_readme_excerpt(&mut self, full_name: &str, max_bytes: usize) -> Option<String> {
+    pub async fn fetch_readme_excerpt(
+        &mut self,
+        full_name: &str,
+        max_bytes: usize,
+    ) -> Option<String> {
         if self.core_remaining == 0 {
-            let wait = self.core_reset.saturating_duration_since(std::time::Instant::now());
+            let wait = self
+                .core_reset
+                .saturating_duration_since(std::time::Instant::now());
             if wait > Duration::ZERO {
                 tracing::warn!("rate limit core (README), attente {:?}", wait);
                 tokio::time::sleep(wait).await;
@@ -327,7 +379,13 @@ impl GitHubClient {
             self.core_reset = std::time::Instant::now() + Duration::from_secs(3600);
         }
         let url = format!("https://api.github.com/repos/{full_name}/readme");
-        let resp = self.http.get(&url).header("Accept", "application/vnd.github.raw").send().await.ok()?;
+        let resp = self
+            .http
+            .get(&url)
+            .header("Accept", "application/vnd.github.raw")
+            .send()
+            .await
+            .ok()?;
         self.core_remaining = self.core_remaining.saturating_sub(1);
         if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
             || resp.status() == reqwest::StatusCode::FORBIDDEN
@@ -346,7 +404,10 @@ impl GitHubClient {
                     Duration::from_secs(ts.saturating_sub(now) + 1)
                 })
                 .unwrap_or(Duration::from_secs(60));
-            tracing::warn!("rate limit (README {full_name}), arrêt du budget : attente {:?} conseillée", wait);
+            tracing::warn!(
+                "rate limit (README {full_name}), arrêt du budget : attente {:?} conseillée",
+                wait
+            );
             self.core_remaining = 0;
             self.core_reset = std::time::Instant::now() + wait;
             return None;
@@ -357,15 +418,19 @@ impl GitHubClient {
         let text = resp.text().await.ok()?;
         let mut s: String = text.chars().take(max_bytes).collect();
         if text.len() > max_bytes {
-            s.push_str("…");
+            s.push('…');
         }
         Some(s)
     }
 
     /// Recherche un repo par nom exact "owner/repo" (pour fetch à la demande).
     pub async fn lookup_repo(&mut self, owner_repo: &str) -> Result<Option<SearchHitRaw>> {
-        let url = format!("https://api.github.com/search/repositories?q={owner_repo}+in:full_name&per_page=5");
-        let gate_wait = self.search_gate.saturating_duration_since(std::time::Instant::now());
+        let url = format!(
+            "https://api.github.com/search/repositories?q={owner_repo}+in:full_name&per_page=5"
+        );
+        let gate_wait = self
+            .search_gate
+            .saturating_duration_since(std::time::Instant::now());
         if gate_wait > Duration::ZERO {
             tokio::time::sleep(gate_wait).await;
         }

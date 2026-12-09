@@ -11,14 +11,15 @@
 //! Le JS appelle ensuite les méthodes de `UniverseApp` (événements souris/
 //! clavier, resize, recherche, etc.). Les tuiles binaires sont récupérées par
 //! JS (`fetch`) puis injectées via `ingest_region(bytes)`.
+#![cfg(target_arch = "wasm32")]
 
 use gu_camera::CameraMode;
 use gu_engine::{Engine, EngineConfig, Stats};
 use serde::Serialize;
 use std::cell::RefCell;
 use std::rc::Rc;
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
 /// État de navigation typé exposé à React (source de vérité = moteur).
@@ -53,7 +54,9 @@ fn frame_and_consume(e: &mut Engine, dt: f32) -> Stats {
 }
 
 fn js_global() -> js_sys::Object {
-    js_sys::global().dyn_into::<js_sys::Object>().unwrap_or_else(|_| js_sys::Object::new())
+    js_sys::global()
+        .dyn_into::<js_sys::Object>()
+        .unwrap_or_else(|_| js_sys::Object::new())
 }
 
 fn call_callback(name: &str, args: &[&JsValue]) {
@@ -76,7 +79,9 @@ impl UniverseApp {
     /// Vérifie que WebGPU est disponible ; renvoie les infos de l'adaptateur.
     #[wasm_bindgen(js_name = checkWebGPU)]
     pub async fn check_webgpu() -> JsValue {
-        let Some(win) = web_sys::window() else { return JsValue::from_bool(false) };
+        let Some(win) = web_sys::window() else {
+            return JsValue::from_bool(false);
+        };
         let gpu_val = js_sys::Reflect::get(win.navigator().as_ref(), &JsValue::from_str("gpu"))
             .unwrap_or(JsValue::UNDEFINED);
         if gpu_val.is_undefined() || gpu_val.is_null() {
@@ -92,7 +97,8 @@ impl UniverseApp {
         };
         match wasm_bindgen_futures::JsFuture::from(promise).await {
             Ok(v) if !v.is_null() && !v.is_undefined() => {
-                let info = js_sys::Reflect::get(&v, &JsValue::from_str("info")).unwrap_or(JsValue::NULL);
+                let info =
+                    js_sys::Reflect::get(&v, &JsValue::from_str("info")).unwrap_or(JsValue::NULL);
                 let get = |o: &JsValue, k: &str| {
                     js_sys::Reflect::get(o, &JsValue::from_str(k))
                         .ok()
@@ -106,7 +112,10 @@ impl UniverseApp {
                 };
                 set("supported", JsValue::TRUE);
                 set("vendor", JsValue::from_str(&get(&info, "vendor")));
-                set("architecture", JsValue::from_str(&get(&info, "architecture")));
+                set(
+                    "architecture",
+                    JsValue::from_str(&get(&info, "architecture")),
+                );
                 set("device", JsValue::from_str(&get(&info, "device")));
                 set("description", JsValue::from_str(&get(&info, "description")));
                 obj.into()
@@ -126,7 +135,9 @@ impl UniverseApp {
         let el = document
             .get_element_by_id(canvas_id)
             .ok_or_else(|| JsValue::from_str(&format!("canvas #{canvas_id} introuvable")))?;
-        let canvas: HtmlCanvasElement = el.dyn_into().map_err(|_| JsValue::from_str("l'élément n'est pas un canvas"))?;
+        let canvas: HtmlCanvasElement = el
+            .dyn_into()
+            .map_err(|_| JsValue::from_str("l'élément n'est pas un canvas"))?;
 
         let mut config = EngineConfig::default();
         if !config_json.is_empty() {
@@ -167,7 +178,11 @@ impl UniverseApp {
             }
         }
         // taille du canvas = taille CSS * dpr
-        let dpr = web_sys::window().unwrap().device_pixel_ratio().max(1.0).min(2.0);
+        let dpr = web_sys::window()
+            .unwrap()
+            .device_pixel_ratio()
+            .max(1.0)
+            .min(2.0);
         let rect = canvas.get_bounding_client_rect();
         config.width = ((rect.width() as f64 * dpr).max(1.0)) as u32;
         config.height = ((rect.height() as f64 * dpr).max(1.0)) as u32;
@@ -180,22 +195,23 @@ impl UniverseApp {
 
         // callbacks vers JS
         engine.callbacks.on_region_request = Box::new(|depth, code| {
-            call_callback("onRegionRequest", &[&JsValue::from(depth), &JsValue::from_f64(code as f64)]);
+            call_callback(
+                "onRegionRequest",
+                &[&JsValue::from(depth), &JsValue::from_f64(code as f64)],
+            );
         });
         engine.callbacks.on_stats = Box::new(|stats: Stats| {
             if let Ok(v) = serde_wasm_bindgen::to_value(&stats) {
                 call_callback("onStats", &[&v]);
             }
         });
-        engine.callbacks.on_pick = Box::new(|hit| {
-            match hit {
-                Some(h) => {
-                    if let Ok(v) = serde_wasm_bindgen::to_value(&h) {
-                        call_callback("onPick", &[&v]);
-                    }
+        engine.callbacks.on_pick = Box::new(|hit| match hit {
+            Some(h) => {
+                if let Ok(v) = serde_wasm_bindgen::to_value(&h) {
+                    call_callback("onPick", &[&v]);
                 }
-                None => call_callback("onPick", &[&JsValue::NULL]),
             }
+            None => call_callback("onPick", &[&JsValue::NULL]),
         });
         let labels = Rc::new(RefCell::new(Vec::new()));
         {
@@ -255,7 +271,11 @@ impl UniverseApp {
             let now = web_sys::window().unwrap().performance().unwrap().now();
             let dt = {
                 let mut lt = last_t.borrow_mut();
-                let d = if *lt > 0.0 { (now - *lt) / 1000.0 } else { 1.0 / 60.0 };
+                let d = if *lt > 0.0 {
+                    (now - *lt) / 1000.0
+                } else {
+                    1.0 / 60.0
+                };
                 *lt = now;
                 d.clamp(0.0001, 0.1) as f32
             };
@@ -395,7 +415,9 @@ impl UniverseApp {
     /// surbrillance, le reste de l'univers disparaît.
     #[wasm_bindgen(js_name = flyToGalaxy)]
     pub fn fly_to_galaxy(&mut self, community: u32, x: f64, y: f64, z: f64, radius: f64) {
-        self.inner.borrow_mut().fly_to_galaxy(community, [x, y, z], radius);
+        self.inner
+            .borrow_mut()
+            .fly_to_galaxy(community, [x, y, z], radius);
     }
 
     /// Annulation immédiate du voyage en cours (Échap) : arrêt sur place.
@@ -439,7 +461,9 @@ impl UniverseApp {
     /// Action explicite « Visiter le projet phare » depuis la fiche galaxie.
     #[wasm_bindgen(js_name = visitGalaxyFlagship)]
     pub fn visit_galaxy_flagship(&mut self, x: f64, y: f64, z: f64, radius: f64) {
-        self.inner.borrow_mut().visit_galaxy_flagship([x, y, z], radius);
+        self.inner
+            .borrow_mut()
+            .visit_galaxy_flagship([x, y, z], radius);
     }
 
     #[wasm_bindgen(js_name = select)]
@@ -451,7 +475,10 @@ impl UniverseApp {
 
     #[wasm_bindgen(js_name = ingestMeta)]
     pub fn ingest_meta(&mut self, json: &str) -> Result<(), JsValue> {
-        self.inner.borrow_mut().ingest_meta_json(json).map_err(|e| JsValue::from_str(&e.to_string()))
+        self.inner
+            .borrow_mut()
+            .ingest_meta_json(json)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Ingère une tuile binaire. Renvoie le nombre d'étoiles.
@@ -467,7 +494,9 @@ impl UniverseApp {
                 // en-tête GUR1 : depth à l'octet 8, code aux octets 16..24
                 if bytes.len() >= 24 {
                     let code = u64::from_le_bytes(bytes[16..24].try_into().unwrap_or([0; 8]));
-                    self.inner.borrow_mut().on_region_result(bytes[8], code, false, false);
+                    self.inner
+                        .borrow_mut()
+                        .on_region_result(bytes[8], code, false, false);
                 }
                 Err(JsValue::from_str(&e.to_string()))
             }
@@ -494,7 +523,10 @@ impl UniverseApp {
 
     #[wasm_bindgen(js_name = setFilters)]
     pub fn set_filters(&mut self, json: &str) -> Result<(), JsValue> {
-        self.inner.borrow_mut().set_filters_json(json).map_err(|e| JsValue::from_str(&e.to_string()))
+        self.inner
+            .borrow_mut()
+            .set_filters_json(json)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(js_name = setQuality)]
@@ -560,7 +592,8 @@ impl UniverseApp {
 
     #[wasm_bindgen(js_name = galaxies)]
     pub fn galaxies(&self) -> JsValue {
-        serde_wasm_bindgen::to_value(&self.inner.borrow().universe.galaxies).unwrap_or(JsValue::NULL)
+        serde_wasm_bindgen::to_value(&self.inner.borrow().universe.galaxies)
+            .unwrap_or(JsValue::NULL)
     }
 
     #[wasm_bindgen(js_name = meta)]
@@ -594,7 +627,10 @@ impl UniverseApp {
 
     #[wasm_bindgen(js_name = takeGpuErrors)]
     pub fn take_gpu_errors(&self) -> Vec<JsValue> {
-        gu_engine::take_uncaptured().into_iter().map(|s| JsValue::from_str(&s)).collect()
+        gu_engine::take_uncaptured()
+            .into_iter()
+            .map(|s| JsValue::from_str(&s))
+            .collect()
     }
 
     #[wasm_bindgen(js_name = isDeviceLost)]

@@ -4,6 +4,7 @@
 
 import type { GalaxyInfo, LabelHit, NavState, PickHit, Stats } from './types';
 import { api } from './api';
+import { apiUrl, assetUrl } from './config';
 
 // Le module wasm-pack (target web) est servi statiquement depuis /pkg.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -63,7 +64,7 @@ export class GuBridge {
 
   async init(): Promise<GuModule> {
     if (this.mod) return this.mod;
-    const url = '/pkg/gu_wasm_app.js';
+    const url = assetUrl('pkg/gu_wasm_app.js');
     const mod: GuModule = await import(/* @vite-ignore */ url);
     await mod.default();
     this.mod = mod;
@@ -105,7 +106,7 @@ export class GuBridge {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3500);
     try {
-      const r = await fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(codeStr)}`, { signal: controller.signal });
+      const r = await fetch(apiUrl(`/api/region?depth=${depth}&code=${encodeURIComponent(codeStr)}`), { signal: controller.signal });
       if (this.app !== app) return;
       if (r.ok && r.status === 200) {
         const buf = await r.arrayBuffer();

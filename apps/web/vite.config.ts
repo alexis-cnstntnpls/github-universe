@@ -3,7 +3,8 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
-  base: '/',
+  // GitHub Pages sert le site sous /<repo>/ : VITE_BASE=/github-universe/
+  base: process.env.VITE_BASE ?? '/',
   build: {
     target: 'es2022',
     chunkSizeWarningLimit: 1200,

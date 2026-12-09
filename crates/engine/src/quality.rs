@@ -168,7 +168,7 @@ impl QualityController {
     /// Fréquence cible (Hz) — budget de frame pour adapter les seuils
     /// aux écrans 60/120/144 Hz.
     pub fn set_refresh_hz(&mut self, hz: f32) {
-        if hz >= 30.0 && hz <= 360.0 {
+        if (30.0..=360.0).contains(&hz) {
             self.budget_ms = 1000.0 / hz;
         }
     }
@@ -270,8 +270,7 @@ impl QualityController {
             self.bad_for += dt;
             self.good_for = 0.0;
             self.neutral_for = 0.0;
-            self.probe_blackout_s =
-                (self.probe_blackout_s - dt).max(0.0);
+            self.probe_blackout_s = (self.probe_blackout_s - dt).max(0.0);
             if self.bad_for >= self.tuning.down_delay_s && self.tier > QualityTier::Low {
                 self.tier = QualityTier::from_u8(self.tier as u8 - 1);
                 // hystérésis : reset des compteurs, l'EMA garde l'histoire
@@ -383,7 +382,10 @@ mod tests {
         q.set_refresh_hz(60.0);
         // work CPU 5 ms mais dt 40 ms (2 vsync manqués chaque frame)
         sim(&mut q, 240, 5.0, 40.0);
-        assert!(q.tier < QualityTier::Ultra, "vsync manqué soutenu = surcharge réelle");
+        assert!(
+            q.tier < QualityTier::Ultra,
+            "vsync manqué soutenu = surcharge réelle"
+        );
     }
 
     // Tempête soutenue de frames très lentes : la quarantaine est BORNÉE,
@@ -395,7 +397,10 @@ mod tests {
         // 3 s : chaque frame à 300 ms (storm de streaming)
         // 60 frames de 16.7 ms ≈ 1 s ; ici dt réel = 300 ms → 10 frames ≈ 3 s
         sim(&mut q, 12, 300.0, 300.0);
-        assert!(q.tier < QualityTier::Ultra, "une tempête soutenue doit dégrader");
+        assert!(
+            q.tier < QualityTier::Ultra,
+            "une tempête soutenue doit dégrader"
+        );
     }
 
     // Sonde de remontée : charge CPU modérée (10 ms, vsync-pacé) qui ne
@@ -413,7 +418,8 @@ mod tests {
         // la charge se dégrade franchement juste après → rollback au niveau d'avant
         sim(&mut q, 60, 40.0, 16.7);
         assert_eq!(
-            q.tier, QualityTier::Medium,
+            q.tier,
+            QualityTier::Medium,
             "rollback de la sonde quand la charge se dégrade"
         );
     }
@@ -436,7 +442,11 @@ mod tests {
             sim(&mut q, 20, 35.0, 16.7); // 0,33 s lourd → pas assez pour baisser
             sim(&mut q, 20, 4.0, 16.7); // 0,33 s léger
         }
-        assert_eq!(q.tier, QualityTier::High, "les délais sustain filtrent l'oscillation");
+        assert_eq!(
+            q.tier,
+            QualityTier::High,
+            "les délais sustain filtrent l'oscillation"
+        );
     }
 
     #[test]
@@ -444,7 +454,11 @@ mod tests {
         let mut q = QualityController::new(QualityTier::High, true);
         q.set_tier(QualityTier::Low);
         sim(&mut q, 200, 2.0, 16.7); // très rapide mais mode manuel
-        assert_eq!(q.tier, QualityTier::Low, "le mode manuel ne remonte pas seul");
+        assert_eq!(
+            q.tier,
+            QualityTier::Low,
+            "le mode manuel ne remonte pas seul"
+        );
         q.set_auto(true, QualityTier::High);
         // remontée PROGRESSIVE : Low → Medium → High, ~3 s par étape
         sim(&mut q, 450, 2.0, 16.7); // 7,5 s
@@ -456,8 +470,15 @@ mod tests {
         let mut q = QualityController::new(QualityTier::Ultra, true);
         sim(&mut q, 60, 30.0, 16.7);
         q.on_resume(); // l'onglet redevient visible
-        assert!((q.ema_ms - (1000.0 / 60.0)).abs() < 1e-3, "EMA neutre après reprise");
+        assert!(
+            (q.ema_ms - (1000.0 / 60.0)).abs() < 1e-3,
+            "EMA neutre après reprise"
+        );
         sim(&mut q, 60, 3.0, 16.7);
-        assert_eq!(q.tier, QualityTier::Ultra, "pas de décision hâtive après reprise");
+        assert_eq!(
+            q.tier,
+            QualityTier::Ultra,
+            "pas de décision hâtive après reprise"
+        );
     }
 }

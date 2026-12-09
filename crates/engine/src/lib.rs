@@ -20,14 +20,13 @@ pub use client_universe::{ClientUniverse, LodParams, Tile};
 pub use quality::{QualityController, QualityTier};
 
 use glam::{DVec3, Mat4};
-use gu_camera::{CameraInfo, CameraMode, CameraRig, InputState};
-use gu_data_model::wire::RegionTile;
+use gu_camera::{CameraInfo, CameraMode, CameraRig, HOME_DISTANCE, InputState};
 use gu_data_model::{GalaxyShape, RepoId, UniverseMeta};
 use gu_renderer::{
-    DrawList, GlobalsUniform, LinkVertGpu, PlanetInstGpu, RenderConfig, Renderer, SysUniform,
-    TileUniform, MAX_PLANETS, SYSTEM_SLOT, TILE_UNIFORM_ALIGN,
+    DrawList, GalaxyInstGpu, GlobalsUniform, LinkVertGpu, MAX_GALAXIES, MAX_PLANETS, PlanetInstGpu,
+    RenderConfig, Renderer, SYSTEM_SLOT, SysUniform, TILE_UNIFORM_ALIGN, TileUniform,
 };
-use gu_spatial::{Frustum, NodeCode, Ray};
+use gu_spatial::{Frustum, NodeCode};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -65,7 +64,7 @@ impl Default for EngineConfig {
             height: 720,
             render_scale: 1.0,
             bloom: true,
-            bloom_strength: 0.16,
+            bloom_strength: 0.11,
             exposure: 1.0,
             star_scale: 2.8,
             density: 1.0,
@@ -80,7 +79,8 @@ impl Default for EngineConfig {
 }
 
 /// Erreurs GPU non capturées (validation wgpu), consultables depuis JS/wasm.
-pub static UNCAPTURED_ERRORS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+pub static UNCAPTURED_ERRORS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
 
 pub fn push_uncaptured(msg: String) {
     let m = UNCAPTURED_ERRORS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
@@ -118,7 +118,7 @@ pub struct PickHit {
     pub name: String,
     pub pos: [f64; 3],
     pub screen: [f32; 2],
-    /// 0 = étoile (repo), 1 = galaxie (communauté)
+    /// 0 = étoile/repo hôte, 1 = galaxie, 2 = repo lié/planète
     pub kind: u8,
     /// rayon monde utile pour les galaxies (approche de vol), 0 sinon
     pub radius: f32,
@@ -262,9 +262,11 @@ pub struct Engine {
     system: Option<StarSystem>,
     /// étoile voulue pour le système (retentative à l'arrivée des tuiles).
     system_want: Option<RepoId>,
+    /// Position exacte visée au clic. Elle verrouille la caméra et le repère
+    /// local sur la même coordonnée malgré la rotation continue de la galaxie.
+    system_anchor: Option<(RepoId, DVec3)>,
     /// throttle des retentatives de construction (star_info est un scan).
     system_retry: f32,
-    last_frame: Instant,
     frame_ms_ema: f32,
     fps: f32,
     frame_index: u64,
@@ -276,7 +278,10 @@ pub struct Engine {
 // `Surface<'static>` : en wasm, la surface possède le canvas (ownership).
 #[allow(clippy::large_enum_variant)]
 pub enum Target {
-    Headless { width: u32, height: u32 },
+    Headless {
+        width: u32,
+        height: u32,
+    },
     #[cfg(target_arch = "wasm32")]
     Canvas(web_sys::HtmlCanvasElement),
 }
@@ -329,6 +334,7 @@ struct SystemPlanet {
     id: RepoId,
     orbit: f32,
     radius: f32,
+    strength: f32,
     color: u32, // couleur langage réelle du repo lié (RGBA8)
     phase0: f32,
     speed: f32,
@@ -341,6 +347,10 @@ struct StarSystem {
     star_id: RepoId,
     center: DVec3,
     star_size: f32,
+    host_color: [f32; 3],
+    host_seed: f32,
+    host_activity: f32,
+    host_pulse: f32,
     planets: Vec<SystemPlanet>,
     age: f32,
 }
@@ -351,9 +361,9 @@ impl StarSystem {
     fn ring_verts(&self) -> Vec<LinkVertGpu> {
         const SEG: usize = 96;
         let mut verts = Vec::with_capacity(SEG * 2 * self.planets.len());
-        for (idx, p) in self.planets.iter().enumerate() {
-            // discret : plus l'orbite est lointaine, plus la trace est pâle
-            let alpha = (0.32 - idx as f32 * 0.013).max(0.08);
+        for p in &self.planets {
+            // La luminosité de l'orbite représente la force de la relation.
+            let alpha = 0.10 + 0.42 * p.strength;
             let mut pts: Vec<DVec3> = Vec::with_capacity(SEG);
             for k in 0..SEG {
                 let a = (k as f64) / (SEG as f64) * std::f64::consts::TAU;
@@ -374,20 +384,6 @@ impl StarSystem {
         }
         verts
     }
-
-    fn instances(&self) -> Vec<PlanetInstGpu> {
-        self.planets
-            .iter()
-            .map(|p| {
-                let f4 = |v: DVec3, w: f32| [v.x as f32, v.y as f32, v.z as f32, w];
-                PlanetInstGpu {
-                    u: f4(p.u, p.orbit),
-                    v: f4(p.v, p.phase0),
-                    misc: [p.speed, p.radius, p.seed, f32::from_bits(p.color)],
-                }
-            })
-            .collect()
-    }
 }
 
 /// Hash déterministe (SplitMix64) pour générer les couloirs.
@@ -403,39 +399,44 @@ struct MeteorLane {
     base: glam::Vec3, // direction de départ de la tête
     cycle: f32,       // période du couloir (s)
     dur: f32,         // durée visible du tir (s)
-    offset: f32,     // décalage de phase (s)
-    arc: f32,        // distance angulaire du tir (rad)
-    trail: f32,      // longueur de traînée derrière la tête (rad)
-    width: f32,      // largeur angulaire du trait (rad)
-    bright: f32,     // luminosité crête
+    offset: f32,      // décalage de phase (s)
+    arc: f32,         // distance angulaire du tir (rad)
+    trail: f32,       // longueur de traînée derrière la tête (rad)
+    width: f32,       // largeur angulaire du trait (rad)
+    bright: f32,      // luminosité crête
 }
 
 fn meteor_lanes() -> Vec<MeteorLane> {
     let u01 = |v: u64| (v >> 11) as f32 / (1u64 << 53) as f32;
-    let mut lanes = Vec::with_capacity(16);
-    for i in 0..16u64 {
+    // Huit événements animés + deux silhouettes lointaines + six corps 3D.
+    let mut lanes = Vec::with_capacity(8);
+    for i in 0..8u64 {
         let r0 = mix64(i.wrapping_mul(2654435761).wrapping_add(1));
         let r1 = mix64(r0);
         let r2 = mix64(r1);
         let r3 = mix64(r2);
         // base : point uniforme sur la sphère céleste
         let z = 1.0 - 2.0 * u01(r0);
-        let phi = 6.28318530718 * u01(r1);
+        let phi = 6.283_185_5 * u01(r1);
         let s = (1.0 - z * z).max(0.0).sqrt();
         let base = glam::Vec3::new(s * phi.cos(), s * phi.sin(), z).normalize();
         // axe : perpendiculaire à base (le météore glisse dans ce plan)
-        let refv = if base.z.abs() < 0.8 { glam::Vec3::Z } else { glam::Vec3::X };
+        let refv = if base.z.abs() < 0.8 {
+            glam::Vec3::Z
+        } else {
+            glam::Vec3::X
+        };
         let axis = base.cross(refv).normalize();
         lanes.push(MeteorLane {
             axis,
             base,
-            cycle: 6.0 + u01(r2) * 4.0,                      // 6–10 s
-            dur: 2.0 + u01(r3) * 1.0,                          // 2–3 s visibles
-            offset: u01(r2.wrapping_add(7)) * 10.0,           // étale les couloirs
-            arc: 0.10 + u01(r3.wrapping_add(11)) * 0.08,       // 0.10–0.18 rad
-            trail: 0.050 + u01(r0.wrapping_add(3)) * 0.040,    // QUEUE LONGUE 0.05–0.09 rad
-            width: 0.0009 + u01(r1.wrapping_add(5)) * 0.0007,  // ultra fin
-            bright: 0.35 + 0.20 * u01(r0.wrapping_add(13)),
+            cycle: 7.0 + u01(r2) * 5.0, // 7–12 s : plusieurs passages simultanés
+            dur: 1.55 + u01(r3) * 0.75, // traînée lisible 1,5–2,3 s
+            offset: u01(r2.wrapping_add(7)) * 20.0, // étale les couloirs
+            arc: 0.12 + u01(r3.wrapping_add(11)) * 0.10, // 0,12–0,22 rad
+            trail: 0.085 + u01(r0.wrapping_add(3)) * 0.075,
+            width: 0.00055 + u01(r1.wrapping_add(5)) * 0.00042,
+            bright: 0.30 + 0.18 * u01(r0.wrapping_add(13)),
         });
     }
     lanes
@@ -445,7 +446,8 @@ impl Engine {
     /// Météores visibles à l'instant courant → tampon GPU du fond.
     fn update_meteors(&self) -> Vec<gu_renderer::MeteorGpu> {
         let t = self.time;
-        self.meteor_lanes
+        let mut objects: Vec<gu_renderer::MeteorGpu> = self
+            .meteor_lanes
             .iter()
             .map(|ln| {
                 let ph = (t + ln.offset).rem_euclid(ln.cycle);
@@ -467,14 +469,83 @@ impl Engine {
                     tail: dir4(tail, ln.width),
                 }
             })
-            .collect()
+            .collect();
+
+        // Deux comètes lointaines partagent la boucle des météores : aucune
+        // seconde passe plein écran ni bruit procédural par pixel.
+        let deep_specs = [
+            ([-0.63, 0.41, -0.66], 0.0018, -4.0, [0.34, 0.70, 1.00]),
+            ([-0.18, -0.42, -0.89], 0.0016, -4.0, [0.82, 0.42, 1.00]),
+        ];
+        for (i, (direction, radius, kind, color)) in deep_specs.into_iter().enumerate() {
+            let head = glam::Vec3::from_array(direction).normalize();
+            let reference = if head.y.abs() < 0.8 {
+                glam::Vec3::Y
+            } else {
+                glam::Vec3::X
+            };
+            let tangent = head.cross(reference).normalize();
+            let tail = (head - tangent * (0.045 + i as f32 * 0.008)).normalize();
+            objects.push(gu_renderer::MeteorGpu {
+                base: [color[0], color[1], color[2], kind],
+                head: [head.x, head.y, head.z, radius],
+                tail: [tail.x, tail.y, tail.z, i as f32 * 1.31 + 0.7],
+            });
+        }
+
+        // Corps réellement positionnés autour du trou noir. Leur projection
+        // caméra est calculée une fois sur CPU.
+        let axis = glam::Vec3::new(0.101, 0.984, 0.147).normalize();
+        let eu = axis.cross(glam::Vec3::X).normalize();
+        let ev = axis.cross(eu).normalize();
+        let cam = self.camera.position().as_vec3();
+        let specs = [
+            (285_000.0, 10_000.0, 0.095, 0.4, -1.0, [0.42, 0.34, 0.27]),
+            (355_000.0, 15_500.0, -0.061, 2.2, -1.0, [0.31, 0.36, 0.43]),
+            (440_000.0, 8_000.0, 0.044, 4.5, -1.0, [0.46, 0.39, 0.31]),
+            (520_000.0, 6_500.0, -0.031, 1.1, -2.0, [0.32, 0.78, 1.00]),
+            (610_000.0, 7_800.0, 0.022, 3.4, -5.0, [0.55, 0.74, 1.00]),
+            (735_000.0, 9_200.0, -0.017, 5.2, -5.0, [1.00, 0.70, 0.38]),
+        ];
+        for (i, (orbit, radius, speed, phase, kind, color)) in specs.into_iter().enumerate() {
+            let a = phase + t * speed;
+            let vertical = axis * ((a * 0.73 + i as f32).sin() * orbit * 0.10);
+            let pos = (eu * a.cos() + ev * a.sin()) * orbit + vertical;
+            let velocity = (-eu * a.sin() + ev * a.cos()) * (speed.signum() * orbit);
+            let tail = if kind < -1.5 {
+                pos - velocity.normalize_or_zero() * 145_000.0 + pos.normalize_or_zero() * 42_000.0
+            } else {
+                pos
+            };
+            let rel = pos - cam;
+            let center_dir = rel.normalize_or_zero();
+            let angular_radius = radius / rel.length().max(1.0);
+            let tail_dir = (tail - cam).normalize_or_zero();
+            objects.push(gu_renderer::MeteorGpu {
+                base: [color[0], color[1], color[2], kind],
+                head: [center_dir.x, center_dir.y, center_dir.z, angular_radius],
+                tail: [tail_dir.x, tail_dir.y, tail_dir.z, i as f32 * 1.73 + 0.4],
+            });
+        }
+        objects
     }
 
     async fn init_gpu(
         backends: Backends,
         target: Target,
-        config: EngineConfig,
-    ) -> Result<(Instance, Adapter, Device, Queue, Option<Surface<'static>>, Option<SurfaceConfiguration>, String), EngineError> {
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_variables))] config: EngineConfig,
+    ) -> Result<
+        (
+            Instance,
+            Adapter,
+            Device,
+            Queue,
+            Option<Surface<'static>>,
+            Option<SurfaceConfiguration>,
+            String,
+        ),
+        EngineError,
+    > {
         let mut inst_desc = InstanceDescriptor::new_without_display_handle();
         inst_desc.backends = backends;
         let instance = Instance::new(inst_desc);
@@ -488,10 +559,7 @@ impl Engine {
             .await
             .map_err(|_| EngineError::NoAdapter)?;
         let info = adapter.get_info();
-        let adapter_info = format!(
-            "{} {} ({:?})",
-            info.vendor, info.device, info.backend
-        );
+        let adapter_info = format!("{} {} ({:?})", info.vendor, info.device, info.backend);
         let (device, queue) = adapter
             .request_device(&DeviceDescriptor {
                 label: Some("github-universe"),
@@ -524,7 +592,11 @@ impl Engine {
                     height: config.height,
                     present_mode: PresentMode::Fifo,
                     desired_maximum_frame_latency: 2,
-                    alpha_mode: caps.alpha_modes.first().copied().unwrap_or(CompositeAlphaMode::Opaque),
+                    alpha_mode: caps
+                        .alpha_modes
+                        .first()
+                        .copied()
+                        .unwrap_or(CompositeAlphaMode::Opaque),
                     color_space: SurfaceColorSpace::Srgb,
                     view_formats: vec![],
                 };
@@ -537,22 +609,37 @@ impl Engine {
         device.on_uncaptured_error(std::sync::Arc::new(|e| {
             push_uncaptured(format!("{:?}", e));
         }));
-        Ok((instance, adapter, device, queue, surface, surface_config, adapter_info))
+        Ok((
+            instance,
+            adapter,
+            device,
+            queue,
+            surface,
+            surface_config,
+            adapter_info,
+        ))
     }
 
-    fn make_renderer(device: &Device, config: &EngineConfig, surface_format: TextureFormat) -> Renderer {
-        Renderer::new(device, RenderConfig {
-            width: config.width,
-            height: config.height,
-            render_scale: config.render_scale * config.quality_tier.render_scale(),
-            bloom: config.bloom && config.quality_tier.bloom(),
-            bloom_strength: config.bloom_strength,
-            exposure: config.exposure,
-            star_scale: config.star_scale,
-            density: config.density,
-            surface_format,
-            debug_stage: config.debug_stage,
-        })
+    fn make_renderer(
+        device: &Device,
+        config: &EngineConfig,
+        surface_format: TextureFormat,
+    ) -> Renderer {
+        Renderer::new(
+            device,
+            RenderConfig {
+                width: config.width,
+                height: config.height,
+                render_scale: config.render_scale * config.quality_tier.render_scale(),
+                bloom: config.bloom && config.quality_tier.bloom(),
+                bloom_strength: config.bloom_strength,
+                exposure: config.exposure,
+                star_scale: config.star_scale,
+                density: config.density,
+                surface_format,
+                debug_stage: config.debug_stage,
+            },
+        )
     }
 
     fn make_offscreen(device: &Device, width: u32, height: u32) -> OffscreenTarget {
@@ -561,7 +648,11 @@ impl Engine {
         let h = height.max(1);
         let tex = device.create_texture(&TextureDescriptor {
             label: Some("offscreen"),
-            size: Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -570,21 +661,39 @@ impl Engine {
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
-        let bytes_per_row = (w * 4 + 255) / 256 * 256;
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
         let readback = device.create_buffer(&BufferDescriptor {
             label: Some("readback"),
             size: (bytes_per_row as u64) * (h as u64),
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        OffscreenTarget { tex, view, readback, bytes_per_row }
+        OffscreenTarget {
+            tex,
+            view,
+            readback,
+            bytes_per_row,
+        }
     }
 
     /// Crée le moteur en rendu offscreen natif (tests/benchmarks headless).
-    pub async fn new_headless(width: u32, height: u32, config: EngineConfig) -> Result<Self, EngineError> {
-        let config = EngineConfig { width, height, ..config };
+    pub async fn new_headless(
+        width: u32,
+        height: u32,
+        config: EngineConfig,
+    ) -> Result<Self, EngineError> {
+        let config = EngineConfig {
+            width,
+            height,
+            ..config
+        };
         let (_instance, _adapter, device, queue, surface, surface_config, adapter_info) =
-            Self::init_gpu(Backends::PRIMARY, Target::Headless { width, height }, config.clone()).await?;
+            Self::init_gpu(
+                Backends::PRIMARY,
+                Target::Headless { width, height },
+                config.clone(),
+            )
+            .await?;
         let device_lost = Arc::new(Mutex::new(false));
         {
             let flag = device_lost.clone();
@@ -618,8 +727,8 @@ impl Engine {
             meteor_lanes: meteor_lanes(),
             system: None,
             system_want: None,
+            system_anchor: None,
             system_retry: 0.0,
-            last_frame: Instant::now(),
             frame_ms_ema: 16.7,
             fps: 60.0,
             frame_index: 0,
@@ -651,7 +760,10 @@ impl Engine {
                 tracing::error!("device lost: {reason:?} {msg}");
             });
         }
-        let surface_format = surface_config.as_ref().map(|c| c.format).unwrap_or(TextureFormat::Bgra8Unorm);
+        let surface_format = surface_config
+            .as_ref()
+            .map(|c| c.format)
+            .unwrap_or(TextureFormat::Bgra8Unorm);
         let renderer = Self::make_renderer(&device, &config, surface_format);
         let offscreen = if config.debug_offscreen {
             Some(Self::make_offscreen(&device, config.width, config.height))
@@ -681,8 +793,8 @@ impl Engine {
             meteor_lanes: meteor_lanes(),
             system: None,
             system_want: None,
+            system_anchor: None,
             system_retry: 0.0,
-            last_frame: Instant::now(),
             frame_ms_ema: 16.7,
             fps: 60.0,
             frame_index: 0,
@@ -703,7 +815,10 @@ impl Engine {
     }
 
     pub fn surface_format(&self) -> TextureFormat {
-        self.surface_config.as_ref().map(|c| c.format).unwrap_or(TextureFormat::Bgra8Unorm)
+        self.surface_config
+            .as_ref()
+            .map(|c| c.format)
+            .unwrap_or(TextureFormat::Bgra8Unorm)
     }
 
     // -----------------------------------------------------------------------
@@ -722,53 +837,74 @@ impl Engine {
             serde_json::from_str(json).map_err(|e| EngineError::Tile(format!("meta: {e}")))?;
         self.universe.meta = Some(pack.meta);
         self.universe.galaxies = pack.galaxies;
+        self.upload_galaxy_catalog();
+        Ok(())
+    }
+
+    /// Synchronise le catalogue CPU vers les impostors GPU et choisit un axe
+    /// d'accueil dégagé. Cette voie est commune aux données GitHub et à la
+    /// démo synthétique : sans elle, la démo n'affichait que des points.
+    fn upload_galaxy_catalog(&mut self) {
         // impostors de vue lointaine : instances STATIQUES dérivées du méta —
         // base réelle du disque (layout), teinte du langage dominant, activité
-        let inst: Vec<gu_renderer::GalaxyInstGpu> = self
+        // Le buffer est indexé par community_id : le shader des repositories
+        // retrouve ainsi directement la même base, le même centre et la même
+        // vitesse de rotation que le voile galactique.
+        let max_id = self
             .universe
             .galaxies
             .iter()
-            .map(|g| {
-                let shape_id: f32 = match g.shape {
-                    GalaxyShape::Spiral => 0.0,
-                    GalaxyShape::Elliptical => 1.0,
-                    GalaxyShape::Irregular => 2.0,
-                    GalaxyShape::Cloud => 3.0,
-                    GalaxyShape::Ring => 4.0,
-                };
-                let b = &g.basis;
-                gu_renderer::GalaxyInstGpu {
-                    center_size: [
-                        g.centroid[0] as f32,
-                        g.centroid[1] as f32,
-                        g.centroid[2] as f32,
-                        g.radius as f32,
-                    ],
-                    color_shape: [
-                        g.color[0] as f32 / 255.0,
-                        g.color[1] as f32 / 255.0,
-                        g.color[2] as f32 / 255.0,
-                        shape_id,
-                    ],
-                    // wind 2.6 / pitch 0.07 : constantes PARTAGÉES avec
-                    // l'équation des bras du layout (crates/universe)
-                    eu_wind: [b[0][0] as f32, b[0][1] as f32, b[0][2] as f32, 2.6],
-                    ev_pitch: [b[1][0] as f32, b[1][1] as f32, b[1][2] as f32, 0.07],
-                    en_act: [
-                        b[2][0] as f32,
-                        b[2][1] as f32,
-                        b[2][2] as f32,
-                        g.activity.clamp(0.0, 1.0),
-                    ],
-                    meta: [
-                        (g.id + 1) as f32,
-                        3.0,
-                        0.07,
-                        0.0,
-                    ],
-                }
-            })
-            .collect();
+            .map(|g| g.id as usize)
+            .filter(|id| *id < MAX_GALAXIES)
+            .max();
+        let empty = GalaxyInstGpu {
+            center_size: [0.0; 4],
+            color_shape: [0.0; 4],
+            eu_wind: [0.0; 4],
+            ev_pitch: [0.0; 4],
+            en_act: [0.0; 4],
+            meta: [0.0; 4],
+        };
+        let mut inst = vec![empty; max_id.map_or(0, |id| id + 1)];
+        for g in &self.universe.galaxies {
+            let index = g.id as usize;
+            if index >= inst.len() {
+                continue;
+            }
+            let shape_id: f32 = match g.shape {
+                GalaxyShape::Spiral => 0.0,
+                GalaxyShape::Elliptical => 1.0,
+                GalaxyShape::Irregular => 2.0,
+                GalaxyShape::Cloud => 3.0,
+                GalaxyShape::Ring => 4.0,
+            };
+            let b = &g.basis;
+            inst[index] = GalaxyInstGpu {
+                center_size: [
+                    g.centroid[0] as f32,
+                    g.centroid[1] as f32,
+                    g.centroid[2] as f32,
+                    (g.radius * 1.10) as f32,
+                ],
+                color_shape: [
+                    g.color[0] as f32 / 255.0,
+                    g.color[1] as f32 / 255.0,
+                    g.color[2] as f32 / 255.0,
+                    shape_id,
+                ],
+                // wind 1.55 / pitch 0.07 : constantes PARTAGÉES avec
+                // l'équation des bras du layout (crates/universe)
+                eu_wind: [b[0][0] as f32, b[0][1] as f32, b[0][2] as f32, 1.55],
+                ev_pitch: [b[1][0] as f32, b[1][1] as f32, b[1][2] as f32, 0.07],
+                en_act: [
+                    b[2][0] as f32,
+                    b[2][1] as f32,
+                    b[2][2] as f32,
+                    g.activity.clamp(0.0, 1.0),
+                ],
+                meta: [(g.id + 1) as f32, (2 + g.id % 3) as f32, 0.07, 0.0],
+            };
+        }
         self.renderer.write_galaxies(&self.queue, &inst);
 
         // ACCUEIL DÉGAGÉ (audit UX « le trou noir se barre du centre ») :
@@ -778,12 +914,10 @@ impl Engine {
         // par défaut : « Systèmes & langages — dotnet » à cos 0.99 de l'axe).
         // Choisit l'orientation la plus dégagée, uniquement si la caméra est
         // encore en état d'accueil vierge (jamais en cours d'exploration).
-        if self.camera.is_pristine_home() && !self.universe.galaxies.is_empty() {
-            if let Some((yaw, pitch)) = self.choose_home_orientation() {
+        if self.camera.is_pristine_home() && !self.universe.galaxies.is_empty()
+            && let Some((yaw, pitch)) = self.choose_home_orientation() {
                 self.camera.set_home_orientation(yaw, pitch);
             }
-        }
-        Ok(())
     }
 
     /// Orientation d'accueil la plus DÉGAGÉE : l'axe de visée caméra→[0,0,0]
@@ -805,7 +939,7 @@ impl Engine {
                 (
                     (g.count.max(1) as f64).ln().max(1.0),
                     c / dist,
-                    ((g.radius * 1.25) / dist).atan() + 0.10,
+                    ((g.radius * 1.45) / dist).atan() + 0.20,
                 )
             })
             .collect();
@@ -832,7 +966,7 @@ impl Engine {
                     }
                 }
                 cost += pitch.abs() * 0.2; // départage : cadrage léger préféré
-                if best.map_or(true, |(b, _, _)| cost < b) {
+                if best.is_none_or(|(b, _, _)| cost < b) {
                     best = Some((cost, yaw, pitch));
                 }
             }
@@ -853,11 +987,13 @@ impl Engine {
             depth: bytes[8],
             code: u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
         };
-        let slot = self.universe.acquire_slot(code).ok_or_else(|| {
-            EngineError::Tile("plus de slots GPU disponibles".into())
-        })?;
+        let slot = self
+            .universe
+            .acquire_slot(code)
+            .ok_or_else(|| EngineError::Tile("plus de slots GPU disponibles".into()))?;
         let (stars, aggs, links) = self.universe.gpu_buffers(code);
-        self.renderer.upload_tile(&self.device, &self.queue, slot, &stars, &aggs, &links);
+        self.renderer
+            .upload_tile(&self.device, &self.queue, slot, &stars, &aggs, &links);
         if let Some(t) = self.universe.tiles.get_mut(&code) {
             t.slot = Some(slot);
         }
@@ -878,12 +1014,20 @@ impl Engine {
 
     /// Charge les données synthétiques de test du moteur (clairement identifiées).
     pub fn load_synthetic(&mut self, n: usize, seed: u64) {
-        let (meta, tiles) = synthetic::build_tiles(n, seed);
+        let (meta, galaxies, tiles) = synthetic::build_tiles(n, seed);
         self.universe.no_stream = true;
         self.universe.meta = Some(meta);
+        self.universe.galaxies = galaxies;
+        self.upload_galaxy_catalog();
         for t in &tiles {
             let _ = self.ingest_region(t);
         }
+    }
+
+    /// Catalogue courant, utile aux intégrations natives et aux captures
+    /// déterministes (l'API Web expose la même information via WASM).
+    pub fn galaxy_catalog(&self) -> &[gu_data_model::GalaxyInfo] {
+        &self.universe.galaxies
     }
 
     // -----------------------------------------------------------------------
@@ -907,10 +1051,9 @@ impl Engine {
     pub fn return_to_universe(&mut self) {
         self.focus = None;
         self.apply_selection(Selection::Universe);
-        // 1.5e6 : à l'intérieur de la coquille des étoiles — aucune étoile ne
-        // peut s'intercaler devant le trou noir (cf. HOME_DISTANCE), l'ombre
-        // (~86 px) reste dominante au moment du retour.
-        self.camera.fly_to(DVec3::ZERO, 1.5e6);
+        // Le bouton « Univers » retrouve exactement le cadrage d'accueil :
+        // toute la carte tient à l'écran, à la limite du zoom atlas.
+        self.camera.fly_to(DVec3::ZERO, HOME_DISTANCE);
     }
 
     pub fn fly_to_pos(&mut self, pos: [f64; 3], approach_dist: f64) {
@@ -922,11 +1065,10 @@ impl Engine {
 
     /// Sort de la vue galaxie isolée si `pos` est hors de sa sphère (×1.15).
     fn clear_focus_if_outside(&mut self, pos: [f64; 3]) {
-        if let Some(f) = self.focus {
-            if (DVec3::from(pos) - DVec3::from(f.center)).length() > f.radius * 1.15 {
+        if let Some(f) = self.focus
+            && (DVec3::from(pos) - DVec3::from(f.center)).length() > f.radius * 1.15 {
                 self.focus = None;
             }
-        }
     }
 
     /// Vol vers une galaxie. SANS sélection automatique : l'utilisateur
@@ -957,7 +1099,26 @@ impl Engine {
         if drop_system {
             self.select(None);
         }
-        self.camera.fly_to(DVec3::from(pos), (radius * 1.6).max(20000.0));
+        let view_direction = self
+            .universe
+            .galaxies
+            .iter()
+            .find(|g| g.id == community)
+            .map(|g| {
+                let eu = DVec3::from(g.basis[0]);
+                let ev = DVec3::from(g.basis[1]);
+                let mut en = DVec3::from(g.basis[2]);
+                if en.dot(self.camera.forward()) < 0.0 {
+                    en = -en;
+                }
+                (en * 0.80 + eu * 0.46 + ev * 0.20).normalize_or_zero()
+            })
+            .unwrap_or_else(|| self.camera.forward());
+        self.camera.fly_to_oriented(
+            DVec3::from(pos),
+            (radius * 1.6).max(20000.0),
+            view_direction,
+        );
     }
 
     /// Action EXPLICITE « Visiter le projet phare » d'une galaxie : cherche
@@ -967,8 +1128,8 @@ impl Engine {
     pub fn visit_galaxy_flagship(&mut self, pos: [f64; 3], radius: f64) {
         let center = DVec3::from(pos);
         if let Some(id) = self.universe.biggest_star_near(center, radius.max(12000.0)) {
-            if let Some((spos, _)) = self.universe.by_id.get(&id) {
-                self.camera.fly_to(DVec3::from(*spos), 130.0);
+            if let Some(target) = self.displayed_repo_position(id) {
+                self.camera.fly_to(DVec3::from(target), 130.0);
             }
             self.select(Some(id));
         }
@@ -996,7 +1157,9 @@ impl Engine {
             let off = (p.u * ang.cos() + p.v * ang.sin()) * p.orbit as f64;
             let pos = sys.center + off;
             let rel = (pos - cam).as_vec3();
-            let Some((sx, sy, _z)) = gu_spatial::project(rel, vp, w, h) else { continue };
+            let Some((sx, sy, _z)) = gu_spatial::project(rel, vp, w, h) else {
+                continue;
+            };
             let dx = sx - px;
             let dy = sy - py;
             let d2 = dx * dx + dy * dy;
@@ -1009,7 +1172,12 @@ impl Engine {
         }
         best.map(|(_, p, pos, screen)| PickHit {
             id: p.id,
-            name: self.universe.by_id.get(&p.id).map(|(_, n)| n.clone()).unwrap_or_default(),
+            name: self
+                .universe
+                .by_id
+                .get(&p.id)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_default(),
             pos,
             screen,
             kind: 2, // planète = représentation LOCALE d'une relation : type distinct
@@ -1018,8 +1186,7 @@ impl Engine {
     }
 
     pub fn fly_to_repo(&mut self, id: RepoId) -> bool {
-        if let Some((pos, _name)) = self.universe.by_id.get(&id) {
-            let target = *pos;
+        if let Some(target) = self.displayed_repo_position(id) {
             // voler vers un repo hors de la galaxie visitée (recherche, projet
             // similaire) → retour à l'univers complet
             self.clear_focus_if_outside(target);
@@ -1034,8 +1201,11 @@ impl Engine {
                 .map(|(s, _)| s.size.max(0.6) as f64)
                 .unwrap_or(4.0);
             let est_extent = star_size * 7.6; // ~7-8 planètes avant les vraies relations
-            self.camera
-                .fly_to(DVec3::from(target), system_frame_distance(est_extent).max(35.0));
+            self.camera.fly_to(
+                DVec3::from(target),
+                system_frame_distance(est_extent).max(35.0),
+            );
+            self.system_anchor = Some((id, DVec3::from(target)));
             self.select(Some(id));
             true
         } else {
@@ -1043,29 +1213,35 @@ impl Engine {
         }
     }
 
-    /// Picking : rayon depuis le pixel (px, py) → étoile la plus proche,
-    /// sinon galaxie dont le disque projeté contient le curseur.
-    pub fn pick(&mut self, px: f32, py: f32) -> Option<PickHit> {
-        let mut hit = self.pick_query(px, py);
-        // VUE GLOBALE (aucune galaxie ouverte) : un clic sur une ÉTOILE ouvre
-        // SA GALAXIE — pas le repo directement (règle produit : les repos ne
-        // sont directement cliquables qu'une fois leur galaxie visitée).
-        // Résolution par IDENTITÉ de communauté exacte. Le SURVOL n'est pas
-        // affecté (hover() renvoie toujours l'étoile).
-        if let Some(h) = &hit {
-            if h.kind == 0 && self.focus.is_none() {
-                if let Some((cid, label, centroid, radius)) = self.universe.galaxy_of_star(h.id) {
-                    hit = Some(PickHit {
-                        id: cid as RepoId,
-                        name: label,
-                        pos: centroid,
-                        screen: h.screen,
-                        kind: 1,
-                        radius,
-                    });
-                }
+    /// Position visible d'un repository. Dans une galaxie ouverte, sa
+    /// rotation est la même que sur le GPU ; hors focus, la carte reste dans
+    /// son repère statique pour préserver la lisibilité de l'Univers.
+    fn displayed_repo_position(&self, id: RepoId) -> Option<[f64; 3]> {
+        // Une fois entré dans un système, son repère local doit rester fixe.
+        // La galaxie continue de tourner au loin, mais déplacer l'hôte sans
+        // déplacer également la cible de caméra éjecterait tout le système
+        // hors champ en quelques frames.
+        if let Some(sys) = &self.system
+            && sys.star_id == id {
+                return Some(sys.center.to_array());
             }
+        if let Some((anchor_id, anchor)) = self.system_anchor
+            && anchor_id == id {
+                return Some(anchor.to_array());
+            }
+        let (star, world) = self.universe.star_info(id)?;
+        let community = star.community as u32;
+        if self.focus.is_some_and(|f| f.community == community) {
+            Some(self.universe.rotated_world(world, community, self.time))
+        } else {
+            Some(world)
         }
+    }
+
+    /// Picking : en vue Univers, galaxie uniquement ; en vue galaxie,
+    /// repositories et planètes de cette galaxie deviennent interactifs.
+    pub fn pick(&mut self, px: f32, py: f32) -> Option<PickHit> {
+        let hit = self.pick_query(px, py);
         self.hovered = hit.as_ref().map(|h| h.id);
         // Sélection typée CENTRALE : le kind du hit détermine la variante —
         // un id de galaxie n'atteint JAMAIS le chemin « repository ».
@@ -1122,6 +1298,7 @@ impl Engine {
             proj_scale,
             self.config.star_scale,
             self.focus,
+            self.time,
             &self.filter_langs,
             self.filter_min_stars_log,
         );
@@ -1149,6 +1326,7 @@ impl Engine {
                 self.selection = sel;
                 self.selected = None;
                 self.system_want = None;
+                self.system_anchor = None;
                 self.system = None;
                 self.renderer.write_system_rings(&self.queue, &[]);
                 self.renderer.write_system(
@@ -1159,6 +1337,7 @@ impl Engine {
                         up: [0.0; 4],
                         fwd: [0.0; 4],
                         params: [0.0; 4],
+                        host: [0.0; 4],
                     },
                     &[],
                 );
@@ -1192,18 +1371,31 @@ impl Engine {
         let Some((star, world)) = self.universe.star_info(id) else {
             return; // étoile pas encore streamée → retenter plus tard
         };
-        let center = DVec3::from(world);
+        let center = self
+            .system_anchor
+            .filter(|(anchor_id, _)| *anchor_id == id)
+            .map(|(_, anchor)| anchor)
+            .unwrap_or_else(|| DVec3::from(self.displayed_repo_position(id).unwrap_or(world)));
         let star_size = star.size.max(0.6);
         let relations = self.universe.relations_of(id);
 
         // plan orbital de référence : légèrement incliné, stable pour le système
         let sys_tilt = 0.34_f64;
         let n_sys = DVec3::new(sys_tilt.sin() * 0.25, 1.0, sys_tilt.cos() * 0.25).normalize();
-        let refv = if n_sys.x.abs() > 0.85 { DVec3::Y } else { DVec3::X };
+        let refv = if n_sys.x.abs() > 0.85 {
+            DVec3::Y
+        } else {
+            DVec3::X
+        };
         let u_sys = n_sys.cross(refv).normalize();
 
         let mut planets = Vec::new();
-        for (idx, (rid, _w)) in relations.iter().enumerate() {
+        let max_weight = relations
+            .iter()
+            .map(|(_, weight)| *weight)
+            .fold(0.0_f32, f32::max)
+            .max(1e-6);
+        for (idx, (rid, weight)) in relations.iter().enumerate() {
             if idx >= MAX_PLANETS || *rid == id {
                 continue;
             }
@@ -1225,14 +1417,21 @@ impl Engine {
                 None => (0xffc8ccd4, star_size * 0.6),
             };
             let h = (mix64(*rid) >> 11) as f32 / (1u64 << 53) as f32;
+            let strength = (*weight / max_weight).clamp(0.0, 1.0);
             let radius = star_size * (0.16 + 0.14 * (pop / 4.0).min(1.0) + 0.06 * h);
-            let orbit = star_size * (2.4 + idx as f32 * 0.7) * (0.94 + 0.12 * h);
+            // Les relations fortes restent près du repo hôte ; l'index ne
+            // sert qu'à garantir que les orbites ne se superposent pas.
+            let orbit = star_size
+                * (2.4 + idx as f32 * 0.78)
+                * (1.10 - 0.20 * strength)
+                * (0.96 + 0.08 * h);
             // Kepler approx : plus lointaine = plus lente (période 16→45 s)
             let speed = std::f32::consts::TAU / (16.0 + 9.0 * (idx as f32 + 1.0).sqrt());
             planets.push(SystemPlanet {
                 id: *rid,
                 orbit,
                 radius,
+                strength,
                 color,
                 phase0: (mix64(*rid) % 6283) as f32 / 1000.0,
                 speed,
@@ -1241,10 +1440,19 @@ impl Engine {
                 v,
             });
         }
+        let host_color = [
+            (star.color & 255) as f32 / 255.0,
+            ((star.color >> 8) & 255) as f32 / 255.0,
+            ((star.color >> 16) & 255) as f32 / 255.0,
+        ];
         let sys = StarSystem {
             star_id: id,
             center,
             star_size,
+            host_color,
+            host_seed: (mix64(id) >> 11) as f32 / (1u64 << 53) as f32,
+            host_activity: star.intensity.clamp(0.0, 1.5),
+            host_pulse: star.pulse,
             planets,
             age: 0.0,
         };
@@ -1270,8 +1478,8 @@ impl Engine {
                 // l'estimation lancée au fly_to_repo. Le cadrage s'ajuste
                 // en vol, sans téléportation.
                 let just_built = self.system.as_ref().map(|s| s.star_id) == Some(id);
-                if just_built {
-                    if let Some(sys) = &self.system {
+                if just_built
+                    && let Some(sys) = &self.system {
                         let extent = sys
                             .planets
                             .iter()
@@ -1282,10 +1490,19 @@ impl Engine {
                             self.camera.adjust_travel_distance(d);
                         }
                     }
-                }
             }
         }
+        // Le système planétaire reste ancré à son repository pendant
+        // que la galaxie tourne. Calcul CPU unique, sans coût fragmentaire.
+        let displayed_center = self
+            .system
+            .as_ref()
+            .and_then(|sys| self.displayed_repo_position(sys.star_id))
+            .map(DVec3::from);
         if let Some(sys) = &mut self.system {
+            if let Some(center) = displayed_center {
+                sys.center = center;
+            }
             sys.age += dt;
         }
     }
@@ -1307,7 +1524,18 @@ impl Engine {
             right: [right.x, right.y, right.z, 0.0],
             up: [up.x, up.y, up.z, 0.0],
             fwd: [fwd.x, fwd.y, fwd.z, 0.0],
-            params: [fade, sys.planets.len() as f32, 0.0, 0.0],
+            params: [
+                fade,
+                sys.planets.len() as f32,
+                sys.host_activity,
+                sys.host_pulse,
+            ],
+            host: [
+                sys.host_color[0],
+                sys.host_color[1],
+                sys.host_color[2],
+                sys.host_seed,
+            ],
         };
         // tri ARRIÈRE → AVANT des instances : les planètes opaques se
         // recouvrent sans depth buffer → le painter's ordre exige que la
@@ -1344,7 +1572,8 @@ impl Engine {
             params: [fade, 0.0, 0.0, 0.0],
             _pad: [0.0; 8],
         };
-        self.renderer.write_tile_uniform(&self.queue, SYSTEM_SLOT, &tu);
+        self.renderer
+            .write_tile_uniform(&self.queue, SYSTEM_SLOT, &tu);
     }
 
     // -----------------------------------------------------------------------
@@ -1441,8 +1670,8 @@ impl Engine {
             languages: Vec<u32>,
             min_stars: Option<u64>,
         }
-        let f: F = serde_json::from_str(json)
-            .map_err(|e| EngineError::Tile(format!("filters: {e}")))?;
+        let f: F =
+            serde_json::from_str(json).map_err(|e| EngineError::Tile(format!("filters: {e}")))?;
         self.filter_langs = f.languages;
         self.filter_min_stars_log = f
             .min_stars
@@ -1482,7 +1711,16 @@ impl Engine {
         lod.max_instances = lod.max_instances.min(self.quality.tier.max_instances());
         // horloge du streaming : timeout des requêtes en vol, backoff, mort
         self.universe.tick_streaming(dt);
-        self.universe.traverse(cam, &frustum, fov, scene_h as f32, &lod)
+        let (mut draws, requests) =
+            self.universe
+                .traverse(cam, &frustum, fov, scene_h as f32, &lod);
+        // À l'échelle atlas le bloom donne déjà la profondeur lumineuse. Une
+        // seconde passe de halo sur toutes les étoiles doublait l'overdraw et
+        // transformait les galaxies lointaines en taches blanches.
+        if self.camera.mode == CameraMode::Atlas && self.camera.atlas.distance() > 650_000.0 {
+            draws.halo_draws.clear();
+        }
+        (draws, requests)
     }
 
     /// Écrit les uniforms de tuiles (ancre relative caméra + fondu LOD).
@@ -1491,7 +1729,10 @@ impl Engine {
         // Dense slot masks replace repeated linear searches through draw lists.
         let mut used = [false; gu_renderer::MAX_TILE_SLOTS];
         let mut fades = [0.0f32; gu_renderer::MAX_TILE_SLOTS];
-        for slot in draws.star_draws.iter().map(|d| d.slot)
+        for slot in draws
+            .star_draws
+            .iter()
+            .map(|d| d.slot)
             .chain(draws.agg_draws.iter().map(|d| d.slot))
             .chain(draws.halo_draws.iter().map(|d| d.slot))
             .chain(draws.link_draws.iter().map(|d| d.slot))
@@ -1502,8 +1743,12 @@ impl Engine {
             fades[slot as usize] = fade;
         }
         for (code, &slot) in &self.universe.slot_of {
-            if !used[slot] { continue; }
-            let Some(t) = self.universe.tiles.get(code) else { continue };
+            if !used[slot] {
+                continue;
+            }
+            let Some(t) = self.universe.tiles.get(code) else {
+                continue;
+            };
             let anchor = t.anchor;
             let node_half = t.code.half_size() as f32;
             let rel = DVec3::from(anchor) - cam;
@@ -1513,7 +1758,8 @@ impl Engine {
                 params: [fade, 0.0, 0.0, 0.0],
                 _pad: [0.0; 8],
             };
-            self.renderer.write_tile_uniform(&self.queue, slot as usize, &tu);
+            self.renderer
+                .write_tile_uniform(&self.queue, slot, &tu);
         }
         let _ = TILE_UNIFORM_ALIGN;
     }
@@ -1523,7 +1769,8 @@ impl Engine {
         let t0 = Instant::now();
         self.sync_render_quality();
         if self.filters_dirty {
-            self.renderer.set_filter_langs(&self.queue, &self.filter_langs);
+            self.renderer
+                .set_filter_langs(&self.queue, &self.filter_langs);
             self.filters_dirty = false;
         }
         let (draws, requests) = self.update(dt);
@@ -1550,14 +1797,22 @@ impl Engine {
             match surface.get_current_texture() {
                 CurrentSurfaceTexture::Success(tex) => {
                     present_tex = Some(tex);
-                    present_tex.as_ref().unwrap().texture.create_view(&Default::default())
+                    present_tex
+                        .as_ref()
+                        .unwrap()
+                        .texture
+                        .create_view(&Default::default())
                 }
                 CurrentSurfaceTexture::Suboptimal(tex) => {
                     if let Some(sc) = &self.surface_config {
                         surface.configure(&self.device, sc);
                     }
                     present_tex = Some(tex);
-                    present_tex.as_ref().unwrap().texture.create_view(&Default::default())
+                    present_tex
+                        .as_ref()
+                        .unwrap()
+                        .texture
+                        .create_view(&Default::default())
                 }
                 CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => {
                     return self.finish_stats(dt, t0, &draws, requests.len()); // frame sautée
@@ -1577,14 +1832,21 @@ impl Engine {
             return self.finish_stats(dt, t0, &draws, requests.len());
         };
 
-        self.renderer.render(&self.device, &self.queue, &view, &globals, &draws);
+        self.renderer
+            .render(&self.device, &self.queue, &view, &globals, &draws);
         if let Some(tex) = present_tex {
             self.queue.present(tex);
         }
         self.finish_stats(dt, t0, &draws, requests.len())
     }
 
-    fn finish_stats(&mut self, dt: f32, t0: Instant, draws: &DrawList, _n_requests: usize) -> Stats {
+    fn finish_stats(
+        &mut self,
+        dt: f32,
+        t0: Instant,
+        draws: &DrawList,
+        _n_requests: usize,
+    ) -> Stats {
         let elapsed = t0.elapsed().as_secs_f32();
         let frame_ms = elapsed * 1000.0;
         self.frame_ms_ema += (frame_ms - self.frame_ms_ema) * 0.05;
@@ -1603,34 +1865,87 @@ impl Engine {
 
         // Update DOM labels at 30 Hz max, keeping every rendered frame independent.
         // Native callers still get a Stats value for every frame.
-        if self.frame_index % 2 == 0 || self.frame_index == 1 {
-        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
-        let vp = self.camera.view_proj(aspect);
-        let label_fov = match self.camera.mode {
-            CameraMode::Atlas => self.camera.atlas.fov_y,
-            CameraMode::Free => self.camera.free.fov_y,
-        };
-        let label_proj_scale =
-            self.config.height as f32 / (2.0 * (label_fov / 2.0).tan());
-        let labels: Vec<LabelHit> = self
-            .universe
-            .label_candidates(
-                self.camera.position(),
-                vp,
-                self.config.width as f32,
-                self.config.height as f32,
-                if self.focus.is_some() { self.config.label_budget.min(30) } else { self.config.label_budget },
-                label_proj_scale,
-                self.config.star_scale,
-                self.focus,
-                &self.filter_langs,
-                self.filter_min_stars_log,
-                &draws.star_draws,
-            )
-            .into_iter()
-            .map(|(id, name, x, y, kind, community)| LabelHit { id, name, x, y, kind, community })
-            .collect();
-        (self.callbacks.on_labels)(labels);
+        if self.frame_index.is_multiple_of(2) || self.frame_index == 1 {
+            let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+            let vp = self.camera.view_proj(aspect);
+            let label_fov = match self.camera.mode {
+                CameraMode::Atlas => self.camera.atlas.fov_y,
+                CameraMode::Free => self.camera.free.fov_y,
+            };
+            let label_proj_scale = self.config.height as f32 / (2.0 * (label_fov / 2.0).tan());
+            let labels: Vec<LabelHit> = if let Some(sys) = &self.system {
+                // En vue système, le graphe local remplace les labels de la
+                // galaxie : repo hôte au centre, repos liés sur leurs orbites.
+                let cam = self.camera.position();
+                let mut local = Vec::with_capacity(sys.planets.len() + 1);
+                let mut push_repo = |id: RepoId, pos: DVec3, kind: u8| {
+                    let rel = (pos - cam).as_vec3();
+                    let Some((x, y, _)) = gu_spatial::project(
+                        rel,
+                        vp,
+                        self.config.width as f32,
+                        self.config.height as f32,
+                    ) else {
+                        return;
+                    };
+                    let Some((star, _)) = self.universe.star_info(id) else {
+                        return;
+                    };
+                    let name = self
+                        .universe
+                        .by_id
+                        .get(&id)
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_else(|| format!("repo #{id}"));
+                    local.push(LabelHit {
+                        id,
+                        name,
+                        x,
+                        y,
+                        kind,
+                        community: star.community as u32,
+                    });
+                };
+                push_repo(sys.star_id, sys.center, 0);
+                for planet in &sys.planets {
+                    let angle = (planet.phase0 + planet.speed * self.time) as f64;
+                    let pos = sys.center
+                        + (planet.u * angle.cos() + planet.v * angle.sin()) * planet.orbit as f64;
+                    push_repo(planet.id, pos, 2);
+                }
+                local
+            } else {
+                self.universe
+                    .label_candidates(
+                        self.camera.position(),
+                        vp,
+                        self.config.width as f32,
+                        self.config.height as f32,
+                        if self.focus.is_some() {
+                            self.config.label_budget.min(14)
+                        } else {
+                            self.config.label_budget
+                        },
+                        label_proj_scale,
+                        self.config.star_scale,
+                        self.focus,
+                        self.time,
+                        &self.filter_langs,
+                        self.filter_min_stars_log,
+                        &draws.star_draws,
+                    )
+                    .into_iter()
+                    .map(|(id, name, x, y, kind, community)| LabelHit {
+                        id,
+                        name,
+                        x,
+                        y,
+                        kind,
+                        community,
+                    })
+                    .collect()
+            };
+            (self.callbacks.on_labels)(labels);
         }
 
         let ds = self.renderer.draw_stats;
@@ -1647,7 +1962,12 @@ impl Engine {
             render_scale: self.renderer.config.render_scale,
             mode: format!("{:?}", self.camera.mode).to_lowercase(),
             camera: self.camera.info().into(),
-            synthetic: self.universe.meta.as_ref().map(|m| m.source.contains("SYNTHETIC")).unwrap_or(false),
+            synthetic: self
+                .universe
+                .meta
+                .as_ref()
+                .map(|m| m.source.contains("SYNTHETIC"))
+                .unwrap_or(false),
             device: self.adapter_info.clone(),
             frame_index: self.frame_index,
             sel_kind: match self.selection {
@@ -1670,7 +1990,7 @@ impl Engine {
                 CameraMode::Free => self.camera.position().length().max(1.0).log10() as f32,
             },
         };
-        if self.stats_accum % 30 == 0 {
+        if self.stats_accum.is_multiple_of(30) {
             (self.callbacks.on_stats)(stats.clone());
         }
         stats
@@ -1711,7 +2031,11 @@ impl Engine {
     pub fn read_pixels(&self) -> Option<Vec<u8>> {
         let off = self.offscreen.as_ref()?;
         let (w, h) = (off.tex.width(), off.tex.height());
-        let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("readback") });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("readback"),
+            });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &off.tex,
@@ -1727,7 +2051,11 @@ impl Engine {
                     rows_per_image: Some(h),
                 },
             },
-            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
         self.queue.submit([encoder.finish()]);
         let slice = off.readback.slice(..);
@@ -1756,7 +2084,11 @@ impl Engine {
     pub async fn read_pixels_async(&self) -> Option<Vec<u8>> {
         let off = self.offscreen.as_ref()?;
         let (w, h) = (off.tex.width(), off.tex.height());
-        let mut encoder = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("readback") });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("readback"),
+            });
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &off.tex,
@@ -1772,7 +2104,11 @@ impl Engine {
                     rows_per_image: Some(h),
                 },
             },
-            Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
         self.queue.submit([encoder.finish()]);
         let slice = off.readback.slice(..);
@@ -1788,7 +2124,9 @@ impl Engine {
                 Some(Ok(Err(_))) | Some(Err(_)) => return None,
                 None => {
                     let p = js_sys::Promise::new(&mut |resolve, _reject| {
-                        let _ = web_sys::window().unwrap().set_timeout_with_callback(&resolve);
+                        let _ = web_sys::window()
+                            .unwrap()
+                            .set_timeout_with_callback(&resolve);
                     });
                     let _ = wasm_bindgen_futures::JsFuture::from(p).await;
                 }
@@ -1809,15 +2147,24 @@ impl Engine {
     /// Clear uni de la cible offscreen (debug E2E) — ne marche que si debug_offscreen.
     pub fn debug_clear(&self, r: f32, g: f32, b: f32, a: f32) {
         let Some(off) = &self.offscreen else { return };
-        let mut enc = self.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("debug_clear") });
+        let mut enc = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("debug_clear"),
+            });
         {
-            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            let pass = enc.begin_render_pass(&RenderPassDescriptor {
                 label: Some("clear"),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: &off.view,
                     resolve_target: None,
                     ops: Operations {
-                        load: LoadOp::Clear(wgpu::Color { r: r as f64, g: g as f64, b: b as f64, a: a as f64 }),
+                        load: LoadOp::Clear(wgpu::Color {
+                            r: r as f64,
+                            g: g as f64,
+                            b: b as f64,
+                            a: a as f64,
+                        }),
                         store: StoreOp::Store,
                     },
                     depth_slice: None,
@@ -1846,7 +2193,12 @@ impl Engine {
             render_scale: self.renderer.config.render_scale,
             mode: format!("{:?}", self.camera.mode).to_lowercase(),
             camera: self.camera.info().into(),
-            synthetic: self.universe.meta.as_ref().map(|m| m.source.contains("SYNTHETIC")).unwrap_or(false),
+            synthetic: self
+                .universe
+                .meta
+                .as_ref()
+                .map(|m| m.source.contains("SYNTHETIC"))
+                .unwrap_or(false),
             device: self.adapter_info.clone(),
             frame_index: self.frame_index,
             view_scale: match self.camera.mode {
@@ -1899,7 +2251,10 @@ mod headless_tests {
             return;
         }
         unsafe {
-            std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json");
+            std::env::set_var(
+                "VK_ICD_FILENAMES",
+                "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+            );
         }
         pollster::block_on(async {
             let mut engine = Engine::new_headless(320, 180, EngineConfig::default())
@@ -1908,20 +2263,42 @@ mod headless_tests {
             engine.load_synthetic(5000, 42);
             // quelques frames pour laisser la caméra / le LOD se stabiliser
             let mut stats = Stats {
-                fps: 0.0, frame_ms: 0.0, draw_calls: 0, star_instances: 0, agg_instances: 0,
-                tiles_loaded: 0, tiles_requested: 0, quality: 0, render_scale: 0.0,
-                mode: String::new(), camera: CameraInfoJson {
-                    mode: String::new(), pos: [0.0; 3], target: [0.0; 3],
-                    distance: 0.0, speed: 0.0, transitioning: false,
+                fps: 0.0,
+                frame_ms: 0.0,
+                draw_calls: 0,
+                star_instances: 0,
+                agg_instances: 0,
+                tiles_loaded: 0,
+                tiles_requested: 0,
+                quality: 0,
+                render_scale: 0.0,
+                mode: String::new(),
+                camera: CameraInfoJson {
+                    mode: String::new(),
+                    pos: [0.0; 3],
+                    target: [0.0; 3],
+                    distance: 0.0,
+                    speed: 0.0,
+                    transitioning: false,
                 },
-                synthetic: true, device: String::new(), frame_index: 0,
-                sel_kind: 0, sel_id: 0, focus_id: None, traveling: false, view_scale: 0.0,
+                synthetic: true,
+                device: String::new(),
+                frame_index: 0,
+                sel_kind: 0,
+                sel_id: 0,
+                focus_id: None,
+                traveling: false,
+                view_scale: 0.0,
             };
             for _ in 0..5 {
                 stats = engine.frame(1.0 / 60.0);
             }
             assert!(stats.tiles_loaded > 0, "tuiles chargées");
-            assert!(stats.star_instances + stats.agg_instances > 0, "instances dessinées: {:?}", stats);
+            assert!(
+                stats.star_instances + stats.agg_instances > 0,
+                "instances dessinées: {:?}",
+                stats
+            );
             let pixels = engine.read_pixels().expect("readback");
             // la scène ne doit pas être noire : compte les pixels lumineux
             let lum = pixels
@@ -1937,39 +2314,69 @@ mod headless_tests {
                 stats.tiles_loaded,
                 100.0 * lum as f32 / total as f32
             );
-            assert!(lum > total / 100, "au moins 1% de pixels lumineux (lum={lum}, total={total})");
+            assert!(
+                lum > total / 100,
+                "au moins 1% de pixels lumineux (lum={lum}, total={total})"
+            );
         });
     }
 
     #[test]
     fn adaptive_resolution_preserves_black_hole_projection_and_full_output() {
-        if !lavapipe() { return; }
+        if !lavapipe() {
+            return;
+        }
         unsafe {
-            std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json");
+            std::env::set_var(
+                "VK_ICD_FILENAMES",
+                "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+            );
         }
         pollster::block_on(async {
-            let config = EngineConfig { auto_quality: false, debug_stage: 1, ..EngineConfig::default() };
+            let config = EngineConfig {
+                auto_quality: false,
+                debug_stage: 1,
+                ..EngineConfig::default()
+            };
             let mut e = Engine::new_headless(640, 360, config).await.unwrap();
-            for tier in [QualityTier::High, QualityTier::Low, QualityTier::Medium, QualityTier::Ultra, QualityTier::Low, QualityTier::High] {
+            for tier in [
+                QualityTier::High,
+                QualityTier::Low,
+                QualityTier::Medium,
+                QualityTier::Ultra,
+                QualityTier::Low,
+                QualityTier::High,
+            ] {
                 e.quality.tier = tier;
                 e.frame(1.0 / 60.0);
                 let (w, h) = e.renderer.scene_size();
-                assert_eq!((w, h), ((640.0 * tier.render_scale()) as u32, (360.0 * tier.render_scale()) as u32));
+                assert_eq!(
+                    (w, h),
+                    (
+                        (640.0 * tier.render_scale()) as u32,
+                        (360.0 * tier.render_scale()) as u32
+                    )
+                );
                 let g = e.build_globals(640.0 / 360.0, w, h, 1.0 / 60.0);
                 assert_eq!(g.resolution, [w as f32, h as f32]);
-                let stride = (w * 8 + 255) / 256 * 256;
+                let stride = (w * 8).div_ceil(256) * 256;
                 let buf = e.device.create_buffer(&BufferDescriptor {
                     label: Some("black-hole-shadow-regression"),
                     size: stride as u64 * h as u64,
                     usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                let mut enc = e.device.create_command_encoder(&CommandEncoderDescriptor::default());
-                e.renderer.readback_scene(&e.device, &e.queue, &mut enc, &buf, w, h);
+                let mut enc = e
+                    .device
+                    .create_command_encoder(&CommandEncoderDescriptor::default());
+                e.renderer
+                    .readback_scene(&e.device, &e.queue, &mut enc, &buf, w, h);
                 e.queue.submit([enc.finish()]);
                 let slice = buf.slice(..);
                 let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(MapMode::Read, move |r| { let _ = tx.send(r); });
+                slice.map_async(MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
                 let _ = e.device.poll(PollType::wait_indefinitely());
                 rx.recv().unwrap().unwrap();
                 let data = slice.get_mapped_range().unwrap();
@@ -1986,8 +2393,14 @@ mod headless_tests {
                     }
                 }
                 assert!(count > 50.0, "no black-hole shadow at {tier:?}");
-                assert!((sx / count - w as f64 / 2.0).abs() < 2.0, "shadow x at {tier:?}");
-                assert!((sy / count - h as f64 / 2.0).abs() < 2.0, "shadow y at {tier:?}");
+                assert!(
+                    (sx / count - w as f64 / 2.0).abs() < 2.0,
+                    "shadow x at {tier:?}"
+                );
+                assert!(
+                    (sy / count - h as f64 / 2.0).abs() < 2.0,
+                    "shadow y at {tier:?}"
+                );
                 drop(data);
                 buf.unmap();
                 assert_eq!(e.read_pixels().unwrap().len(), 640 * 360 * 4);
@@ -2001,7 +2414,10 @@ mod headless_tests {
             return;
         }
         unsafe {
-            std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json");
+            std::env::set_var(
+                "VK_ICD_FILENAMES",
+                "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+            );
         }
         pollster::block_on(async {
             let mut engine = Engine::new_headless(320, 180, EngineConfig::default())
@@ -2017,23 +2433,95 @@ mod headless_tests {
                 .keys()
                 .find(|id| !engine.universe.relations_of(**id).is_empty())
                 .expect("étoile liée dans les tuiles synthétiques");
+            let (host_star, _) = engine.universe.star_info(id).expect("repo hôte");
             engine.select(Some(id));
             // frame() pilote la construction du système (streaming interne)
             let _ = engine.frame(1.0 / 60.0);
             let n = engine.system.as_ref().map(|s| s.planets.len()).unwrap_or(0);
-            assert!(n > 0, "le système planétaire doit avoir des planètes (relations)");
+            assert!(
+                n > 0,
+                "le système planétaire doit avoir des planètes (relations)"
+            );
             eprintln!("système: {n} planètes autour de {id}");
             // rend des frames : les planètes orbitent (positions GPU animées)
             for _ in 0..3 {
                 let stats = engine.frame(1.0 / 60.0);
-                assert!(stats.star_instances + stats.agg_instances > 0, "rendu vivant");
+                assert!(
+                    stats.star_instances + stats.agg_instances > 0,
+                    "rendu vivant"
+                );
             }
             // le picking planète marche : vérifie chaque position écran des planètes
             let sys = engine.system.as_ref().unwrap();
             assert_eq!(sys.star_id, id, "l'étoile hôte est la sélection");
+            let expected_host_color = [
+                (host_star.color & 255) as f32 / 255.0,
+                ((host_star.color >> 8) & 255) as f32 / 255.0,
+                ((host_star.color >> 16) & 255) as f32 / 255.0,
+            ];
+            assert_eq!(
+                sys.host_color, expected_host_color,
+                "le centre conserve la couleur de langage du repo sélectionné"
+            );
             assert!(
-                sys.planets.iter().all(|p| p.orbit > 0.0 && p.radius > 0.0),
-                "orbites et rayons valides"
+                sys.planets.iter().all(|p| p.orbit > 0.0
+                    && p.radius > 0.0
+                    && p.strength > 0.0
+                    && p.strength <= 1.0),
+                "orbites, rayons et forces de relation valides"
+            );
+        });
+    }
+
+    #[test]
+    fn focused_planetary_system_stays_anchored_after_galaxy_rotation() {
+        if !lavapipe() {
+            return;
+        }
+        unsafe {
+            std::env::set_var(
+                "VK_ICD_FILENAMES",
+                "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+            );
+        }
+        pollster::block_on(async {
+            let mut engine = Engine::new_headless(320, 180, EngineConfig::default())
+                .await
+                .unwrap();
+            engine.load_synthetic(4000, 7);
+            engine.frame(1.0 / 60.0);
+
+            let id = *engine
+                .universe
+                .by_id
+                .keys()
+                .find(|id| !engine.universe.relations_of(**id).is_empty())
+                .expect("linked repository");
+            let (star, _) = engine.universe.star_info(id).expect("repository star");
+            let galaxy = engine
+                .universe
+                .galaxies
+                .iter()
+                .find(|g| g.id == star.community as u32)
+                .cloned()
+                .expect("repository galaxy");
+
+            engine.fly_to_galaxy(galaxy.id, galaxy.centroid, galaxy.radius);
+            for _ in 0..210 {
+                engine.frame(1.0 / 60.0);
+            }
+            assert!(engine.fly_to_repo(id));
+            engine.frame(1.0 / 60.0);
+            let anchored = engine.system.as_ref().expect("built system").center;
+
+            for _ in 0..300 {
+                engine.frame(1.0 / 60.0);
+            }
+            let current = engine.system.as_ref().expect("persistent system").center;
+            assert!(
+                current.distance(anchored) < 1e-6,
+                "solar system drifted by {} world units",
+                current.distance(anchored)
             );
         });
     }
@@ -2044,7 +2532,10 @@ mod headless_tests {
             return;
         }
         unsafe {
-            std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json");
+            std::env::set_var(
+                "VK_ICD_FILENAMES",
+                "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+            );
         }
         pollster::block_on(async {
             let mut engine = Engine::new_headless(320, 180, EngineConfig::default())
@@ -2077,7 +2568,10 @@ mod headless_tests {
         let star = Vec3::new(0.0, 0.0, -10.0);
         let bl = Vec3::new(0.0, 0.0, 1.0); // centre du disque (z = 1)
         let n = bl.x * right + bl.y * up - bl.z * fwd; // -z * fwd = (0, 0, +1) vers la caméra
-        assert!(n.z > 0.0, "la face visible doit pointer vers la caméra (+Z)");
+        assert!(
+            n.z > 0.0,
+            "la face visible doit pointer vers la caméra (+Z)"
+        );
 
         // Cas 1 : planète DERRIÈRE l'étoile (étoile entre caméra et planète) → face JOUR visible
         let ppos_behind = Vec3::new(0.0, 0.0, -12.0);

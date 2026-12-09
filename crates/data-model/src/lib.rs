@@ -253,8 +253,8 @@ pub mod wire {
         pub color: u32, // RGBA8
         pub pulse: f32,
         pub intensity: f32,
-        pub lang: u16,       // id de langage (0 = inconnu) — filtres
-        pub stars_log: u16,   // log10(stars+1) * 100 — filtres popularité
+        pub lang: u16,      // id de langage (0 = inconnu) — filtres
+        pub stars_log: u16, // log10(stars+1) * 100 — filtres popularité
         /// identifiant de communauté (galaxie) RÉEL du repo — la vue isolée
         /// filtre par IDENTITÉ exacte, pas par sphère géométrique (audit P0)
         pub community: u16,
@@ -359,7 +359,10 @@ pub mod wire {
 
         pub fn decode(buf: &[u8]) -> Result<Self, WireError> {
             if buf.len() < HEADER_SIZE {
-                return Err(WireError::Truncated { needed: HEADER_SIZE, have: buf.len() });
+                return Err(WireError::Truncated {
+                    needed: HEADER_SIZE,
+                    have: buf.len(),
+                });
             }
             if &buf[0..4] != MAGIC {
                 return Err(WireError::BadMagic);
@@ -385,12 +388,17 @@ pub mod wire {
                 + n_aggs * WIRE_AGG_SIZE
                 + n_links * WIRE_LINK_SIZE;
             if buf.len() < need {
-                return Err(WireError::Truncated { needed: need, have: buf.len() });
+                return Err(WireError::Truncated {
+                    needed: need,
+                    have: buf.len(),
+                });
             }
             let mut stars = Vec::with_capacity(n_stars);
             for i in 0..n_stars {
                 let off = HEADER_SIZE + i * WIRE_STAR_SIZE;
-                stars.push(bytemuck::pod_read_unaligned(&buf[off..off + WIRE_STAR_SIZE]));
+                stars.push(bytemuck::pod_read_unaligned(
+                    &buf[off..off + WIRE_STAR_SIZE],
+                ));
             }
             let mut off = HEADER_SIZE + n_stars * WIRE_STAR_SIZE;
             let mut aggs = Vec::with_capacity(n_aggs);
@@ -400,19 +408,27 @@ pub mod wire {
             }
             let mut links = Vec::with_capacity(n_links);
             for _ in 0..n_links {
-                links.push(bytemuck::pod_read_unaligned(&buf[off..off + WIRE_LINK_SIZE]));
+                links.push(bytemuck::pod_read_unaligned(
+                    &buf[off..off + WIRE_LINK_SIZE],
+                ));
                 off += WIRE_LINK_SIZE;
             }
             let mut names = Vec::with_capacity(n_names);
             for _ in 0..n_names {
                 if off + 2 > buf.len() {
-                    return Err(WireError::Truncated { needed: off + 2, have: buf.len() });
+                    return Err(WireError::Truncated {
+                        needed: off + 2,
+                        have: buf.len(),
+                    });
                 }
                 let len = u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as usize;
                 off += 2;
                 need = off + len;
                 if buf.len() < need {
-                    return Err(WireError::Truncated { needed: need, have: buf.len() });
+                    return Err(WireError::Truncated {
+                        needed: need,
+                        have: buf.len(),
+                    });
                 }
                 names.push(String::from_utf8_lossy(&buf[off..off + len]).into_owned());
                 off += len;
@@ -456,6 +472,12 @@ pub struct RepoDetail {
     pub created_at: Option<String>,
     pub last_push_at: Option<String>,
     pub updated_at: Option<String>,
+    /// Instant où les compteurs ont été observés directement via GitHub REST.
+    pub observed_at: String,
+    /// Vrai si l'observation REST a moins de 15 minutes.
+    pub is_fresh: bool,
+    /// Provenance explicite de la fiche (jamais déduite du rendu).
+    pub source: String,
     pub topics: Vec<String>,
     pub homepage: Option<String>,
     pub license: Option<String>,
@@ -604,7 +626,8 @@ mod tests {
     use super::*;
 
     fn sample_tile() -> RegionTile {
-        let mut t = RegionTile {
+        
+        RegionTile {
             depth: 7,
             node_code: 0xABCDEF,
             anchor: [1.0e6, -2.0e6, 3.5e5],
@@ -646,10 +669,14 @@ mod tests {
                 flags: 0,
                 _pad: [0; 3],
             }],
-            links: vec![WireLink { a: 1, b: 2, weight: 0.75, _pad: [0; 4] }],
+            links: vec![WireLink {
+                a: 1,
+                b: 2,
+                weight: 0.75,
+                _pad: [0; 4],
+            }],
             names: vec!["torvalds/linux".into(), "octocat/hello".into()],
-        };
-        t
+        }
     }
 
     #[test]
@@ -671,7 +698,10 @@ mod tests {
     fn wire_rejects_bad_magic() {
         let mut bytes = sample_tile().encode();
         bytes[0] = b'X';
-        assert!(matches!(RegionTile::decode(&bytes), Err(WireError::BadMagic)));
+        assert!(matches!(
+            RegionTile::decode(&bytes),
+            Err(WireError::BadMagic)
+        ));
     }
 
     #[test]

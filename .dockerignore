@@ -1,0 +1,9 @@
+target
+apps/web/node_modules
+apps/web/dist
+apps/web/public/pkg
+apps/web/src/wasm
+.git
+*.log
+.env
+deploy/oracle/.env

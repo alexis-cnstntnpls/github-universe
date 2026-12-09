@@ -15,7 +15,7 @@
 //! Les positions produites sont en f64, bornées dans l'octree de l'univers.
 
 use glam::DVec3;
-use gu_data_model::{CommunityId, ClusterId, GalaxyShape, Star, StarFlags, VisualProps};
+use gu_data_model::{ClusterId, CommunityId, GalaxyShape, Star, StarFlags, VisualProps};
 use gu_spatial::UNIVERSE_HALF_EXTENT;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -42,40 +42,190 @@ const PROTECTED_SHORT: &[&str] = &[
 /// les ignore simplement comme features et comme étiquettes.
 const TECH_STOP: &[&str] = &[
     // web / url
-    "http", "https", "www", "com", "org",
+    "http",
+    "https",
+    "www",
+    "com",
+    "org",
     // fourre-tout parcours GitHub
-    "code", "coding", "awesome", "skills", "superpowers", "hacktoberfest", "plus",
-    "list", "lists", "curated", "collection", "collections", "resource", "resources",
-    "guide", "guides", "tutorial", "tutorials", "course", "courses", "learning", "learn",
-    "roadmap", "interview", "education", "study", "challenge",
+    "code",
+    "coding",
+    "awesome",
+    "skills",
+    "superpowers",
+    "hacktoberfest",
+    "plus",
+    "list",
+    "lists",
+    "curated",
+    "collection",
+    "collections",
+    "resource",
+    "resources",
+    "guide",
+    "guides",
+    "tutorial",
+    "tutorials",
+    "course",
+    "courses",
+    "learning",
+    "learn",
+    "roadmap",
+    "interview",
+    "education",
+    "study",
+    "challenge",
     // boilerplate readme
-    "readme", "changelog", "license", "licensed", "licence", "copyright", "spdx", "mit", "bsd",
-    "apache", "gpl", "mozilla", "unlicense",
-    "install", "installation", "installed", "getting", "started", "quickstart",
-    "usage", "overview", "introduction", "features", "feature",
-    "documentation", "docs", "doc", "reference", "wiki", "faq",
-    "example", "examples", "sample", "samples", "demo", "demos", "snippet", "snippets",
-    "build", "building", "built",
-    "project", "projects", "repository", "repos", "repo", "opensource", "source",
-    "contributors", "contributing", "maintained", "maintainers", "community", "version",
-    "release", "releases",
+    "readme",
+    "changelog",
+    "license",
+    "licensed",
+    "licence",
+    "copyright",
+    "spdx",
+    "mit",
+    "bsd",
+    "apache",
+    "gpl",
+    "mozilla",
+    "unlicense",
+    "install",
+    "installation",
+    "installed",
+    "getting",
+    "started",
+    "quickstart",
+    "usage",
+    "overview",
+    "introduction",
+    "features",
+    "feature",
+    "documentation",
+    "docs",
+    "doc",
+    "reference",
+    "wiki",
+    "faq",
+    "example",
+    "examples",
+    "sample",
+    "samples",
+    "demo",
+    "demos",
+    "snippet",
+    "snippets",
+    "build",
+    "building",
+    "built",
+    "project",
+    "projects",
+    "repository",
+    "repos",
+    "repo",
+    "opensource",
+    "source",
+    "contributors",
+    "contributing",
+    "maintained",
+    "maintainers",
+    "community",
+    "version",
+    "release",
+    "releases",
     // auto-descriptions trop génériques (X is a library for Y)
-    "simple", "basic", "easy", "lightweight", "fast", "modern", "powerful",
-    "tool", "tools", "toolkit", "toolbox", "library", "libraries", "framework", "frameworks",
-    "application", "applications", "app", "apps", "software", "package", "packages", "module",
-    "engine", "platform", "solution", "general", "purpose",
+    "simple",
+    "basic",
+    "easy",
+    "lightweight",
+    "fast",
+    "modern",
+    "powerful",
+    "tool",
+    "tools",
+    "toolkit",
+    "toolbox",
+    "library",
+    "libraries",
+    "framework",
+    "frameworks",
+    "application",
+    "applications",
+    "app",
+    "apps",
+    "software",
+    "package",
+    "packages",
+    "module",
+    "engine",
+    "platform",
+    "solution",
+    "general",
+    "purpose",
 ];
 
 /// Tokens de langages / plateformes / protocoles : JAMAIS utilisés comme
 /// label de galaxie (un langage ne définit pas un écosystème à lui seul —
 /// « deux repos en Python » ne forment pas une communauté « python »).
 const LABEL_LANG_STOP: &[&str] = &[
-    "python", "javascript", "typescript", "java", "go", "rust", "php", "ruby", "swift", "kotlin",
-    "dart", "scala", "perl", "haskell", "elixir", "erlang", "clojure", "julia", "lua", "r", "c",
-    "cpp", "csharp", "fsharp", "objectivec", "html", "css", "scss", "less", "shell", "bash",
-    "zsh", "powershell", "batch", "sql", "plsql", "wasm", "webassembly",
-    "windows", "macos", "linux", "ubuntu", "debian", "android", "ios", "web", "browser",
-    "cli", "api", "rest", "http", "https", "node", "nodejs", "deno", "bun", "npm", "pip", "gem",
+    "python",
+    "javascript",
+    "typescript",
+    "java",
+    "go",
+    "rust",
+    "php",
+    "ruby",
+    "swift",
+    "kotlin",
+    "dart",
+    "scala",
+    "perl",
+    "haskell",
+    "elixir",
+    "erlang",
+    "clojure",
+    "julia",
+    "lua",
+    "r",
+    "c",
+    "cpp",
+    "csharp",
+    "fsharp",
+    "objectivec",
+    "html",
+    "css",
+    "scss",
+    "less",
+    "shell",
+    "bash",
+    "zsh",
+    "powershell",
+    "batch",
+    "sql",
+    "plsql",
+    "wasm",
+    "webassembly",
+    "windows",
+    "macos",
+    "linux",
+    "ubuntu",
+    "debian",
+    "android",
+    "ios",
+    "web",
+    "browser",
+    "cli",
+    "api",
+    "rest",
+    "http",
+    "https",
+    "node",
+    "nodejs",
+    "deno",
+    "bun",
+    "npm",
+    "pip",
+    "gem",
 ];
 
 /// Normalisation AVANT le split alphanumérique : les noms techniques à
@@ -140,10 +290,19 @@ pub fn clean_readme(readme: &str) -> String {
         // liens markdown [texte](url) → texte
         loop {
             let Some(start) = l.find('[') else { break };
-            let Some(open) = l[start..].find("](") else { break };
-            let Some(end_rel) = l[start + open + 2..].find(')') else { break };
+            let Some(open) = l[start..].find("](") else {
+                break;
+            };
+            let Some(end_rel) = l[start + open + 2..].find(')') else {
+                break;
+            };
             let text = l[start + 1..start + open].to_string();
-            l = format!("{}{}{}", &l[..start], text, &l[start + open + 3 + end_rel..]);
+            l = format!(
+                "{}{}{}",
+                &l[..start],
+                text,
+                &l[start + open + 3 + end_rel..]
+            );
             if l.find('[').is_none() {
                 break;
             }
@@ -161,7 +320,10 @@ pub fn clean_readme(readme: &str) -> String {
         let l = l.trim_start_matches('#');
         let l: String = l
             .chars()
-            .map(|c| match c { '*' | '_' | '`' | '~' | '>' | '|' => ' ', c => c })
+            .map(|c| match c {
+                '*' | '_' | '`' | '~' | '>' | '|' => ' ',
+                c => c,
+            })
             .collect();
         let l = l.trim().to_string();
         if l.chars().any(|c| c.is_alphanumeric()) {
@@ -387,14 +549,17 @@ pub fn label_propagation(graph: &[Vec<(u32, f32)>], max_iters: usize) -> Vec<u32
             // départage déterministe : score max, puis label min
             let best = scores
                 .iter()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal).then(b.0.cmp(a.0)))
+                .max_by(|a, b| {
+                    a.1.partial_cmp(b.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(b.0.cmp(a.0))
+                })
                 .map(|(l, _)| *l);
-            if let Some(b) = best {
-                if labels[i] != b {
+            if let Some(b) = best
+                && labels[i] != b {
                     labels[i] = b;
                     changed = true;
                 }
-            }
         }
         if !changed {
             break;
@@ -411,7 +576,12 @@ pub fn label_propagation(graph: &[Vec<(u32, f32)>], max_iters: usize) -> Vec<u32
 /// cosinus allouants. Les règles de départage de l'ancienne version sont
 /// conservées à l'identique (argmax strict en faveur du plus petit index de
 /// centroïde ; rng séquencé pareillement).
-pub fn kmeans(vectors: &[&SparseVec], k: usize, iters: usize, seed: u64) -> (Vec<usize>, Vec<SparseVec>) {
+pub fn kmeans(
+    vectors: &[&SparseVec],
+    k: usize,
+    iters: usize,
+    seed: u64,
+) -> (Vec<usize>, Vec<SparseVec>) {
     let n = vectors.len();
     if n == 0 {
         return (vec![], vec![]);
@@ -507,13 +677,13 @@ pub fn kmeans(vectors: &[&SparseVec], k: usize, iters: usize, seed: u64) -> (Vec
 pub struct RepoFeatures {
     pub id: u64,
     pub name: String,
-    pub text: String,          // description + readme + topics + langage
+    pub text: String, // description + readme + topics + langage
     pub language: Option<String>,
     pub stars: u64,
     pub forks: u32,
     pub open_issues: u32,
-    pub activity: f32,         // 0..1 (événements récents / fenêtre)
-    pub growth: f32,           // croissance récente log
+    pub activity: f32, // 0..1 (événements récents / fenêtre)
+    pub growth: f32,   // croissance récente log
     pub events_24h: u64,
     pub stars_gained_24h: i64,
     pub stars_gained_7d: i64,
@@ -568,7 +738,11 @@ pub fn build_feature_space(repos: &[RepoFeatures]) -> FeatureSpace {
 /// (= features + graphe kNN unique + layout proprement dit).
 pub fn layout_universe(repos: &[RepoFeatures]) -> LayoutOutput {
     if repos.is_empty() {
-        return LayoutOutput { stars: vec![], galaxies: vec![], clusters: vec![] };
+        return LayoutOutput {
+            stars: vec![],
+            galaxies: vec![],
+            clusters: vec![],
+        };
     }
     let space = build_feature_space(repos);
     let graph = space.index.knn_graph(8, 0.08);
@@ -584,7 +758,11 @@ pub fn layout_graph(
 ) -> LayoutOutput {
     let n = repos.len();
     if n == 0 {
-        return LayoutOutput { stars: vec![], galaxies: vec![], clusters: vec![] };
+        return LayoutOutput {
+            stars: vec![],
+            galaxies: vec![],
+            clusters: vec![],
+        };
     }
     let vectors = &space.vectors;
     // communautés
@@ -618,8 +796,7 @@ pub fn layout_graph(
     // que leurs étoiles forment un amas sémantique au sein de la galaxie
     // hôte (hiérarchie domaines → sous-communautés, audit §3.2).
     let floor = ((n as f64) * 0.01).ceil().max(30.0) as usize;
-    if merged.len() > 1 && merged.iter()
-            .filter(|(_, m)| m.len() >= floor).count() >= 1 {
+    if merged.len() > 1 && merged.iter().filter(|(_, m)| m.len() >= floor).count() >= 1 {
         let mut stable: Vec<(u32, Vec<usize>)> = Vec::new(); // (label d'origine, membres)
         let mut fragments: Vec<(usize, u32, Vec<usize>)> = Vec::new(); // (docs min, label d'origine, membres)
         for (cid, members) in merged {
@@ -662,7 +839,10 @@ pub fn layout_graph(
         .iter()
         .map(|(_, m)| community_centroid(vectors, m))
         .collect();
-    let galaxy_centers = semantic_galaxy_centers(&comm_cents, UNIVERSE_HALF_EXTENT * 0.62);
+    // L'univers dispose d'une enveloppe plus vaste que les galaxies elles-mêmes :
+    // leurs centres sont très éloignés sans étirer leurs disques ni les pousser
+    // contre les limites spatiales.
+    let galaxy_centers = semantic_galaxy_centers(&comm_cents, UNIVERSE_HALF_EXTENT * 0.80);
 
     // 4. par galaxie : k-means → amas, puis layout interne
     let mut stars_out: Vec<Star> = Vec::with_capacity(n);
@@ -674,8 +854,9 @@ pub fn layout_graph(
         let count = members.len();
         let center = galaxy_centers[gi];
         // rayon de galaxie proportionnel à la racine cubique du nombre de repos
-        let galaxy_radius = (UNIVERSE_HALF_EXTENT * 0.16) * ((count as f64) / (n as f64)).powf(1.0 / 3.0) * 3.0
-            + UNIVERSE_HALF_EXTENT * 0.012;
+        // Taille absolue volontairement indépendante de l'enveloppe globale :
+        // agrandir l'univers augmente l'espace négatif, pas la taille des galaxies.
+        let galaxy_radius = 960_000.0 * ((count as f64) / (n as f64)).powf(1.0 / 3.0) + 24_000.0;
         let shape = pick_shape(*cid, count);
         let k = ((count as f64).sqrt() / 2.2).ceil().clamp(1.0, 48.0) as usize;
         let sub_vecs: Vec<&SparseVec> = members.iter().map(|&i| &vectors[i]).collect();
@@ -767,7 +948,8 @@ pub fn layout_graph(
                         keywords
                             .iter()
                             .find(|k| {
-                                !sigs.contains(&k.as_str()) && !LABEL_LANG_STOP.contains(&k.as_str())
+                                !sigs.contains(&k.as_str())
+                                    && !LABEL_LANG_STOP.contains(&k.as_str())
                             })
                             .cloned()
                     })
@@ -787,7 +969,10 @@ pub fn layout_graph(
         // rang de popularité réelle (stars desc, tie par id) : 0 = populaire
         let mut by_pop: Vec<usize> = members.clone();
         by_pop.sort_by(|&a, &b| {
-            repos[b].stars.cmp(&repos[a].stars).then(repos[a].id.cmp(&repos[b].id))
+            repos[b]
+                .stars
+                .cmp(&repos[a].stars)
+                .then(repos[a].id.cmp(&repos[b].id))
         });
         let mut pop_rank: Vec<f64> = vec![1.0; n];
         for (rank, &ri) in by_pop.iter().enumerate() {
@@ -818,10 +1003,8 @@ pub fn layout_graph(
                 // angle : bras spiral logarithmique porté par l'amas sémantique
                 let theta = match shape {
                     GalaxyShape::Spiral => {
-                        let wind =
-                            2.6 * (r / (0.07 * galaxy_radius)).ln().max(0.0);
-                        arm as f64 * (std::f64::consts::TAU / arms as f64)
-                            - wind
+                        let wind = 2.6 * (r / (0.07 * galaxy_radius)).ln().max(0.0);
+                        arm as f64 * (std::f64::consts::TAU / arms as f64) - wind
                             + (h1 - 0.5) * 0.75
                     }
                     _ => std::f64::consts::TAU * h1,
@@ -833,7 +1016,7 @@ pub fn layout_graph(
                     GalaxyShape::Elliptical => 0.42,
                     _ => 0.30,
                 };
-                let g = ((h1 - 0.5) + (h2 - 0.5)) as f64; // triangulaire
+                let g = (h1 - 0.5) + (h2 - 0.5); // triangulaire
                 let h = match shape {
                     GalaxyShape::Elliptical => r * 0.42,
                     _ => galaxy_radius * y_scale * bulge,
@@ -860,7 +1043,10 @@ pub fn layout_graph(
             clusters_out.push(gu_data_model::ClusterInfo {
                 id: cluster_id,
                 galaxy: *cid,
-                label: keywords.get(ci.min(keywords.len().saturating_sub(1))).cloned().unwrap_or_else(|| format!("amas {cluster_id}")),
+                label: keywords
+                    .get(ci.min(keywords.len().saturating_sub(1)))
+                    .cloned()
+                    .unwrap_or_else(|| format!("amas {cluster_id}")),
                 centroid: [ccenter.x, ccenter.y, ccenter.z],
                 radius: cluster_radius,
                 count: m as u64,
@@ -879,11 +1065,7 @@ pub fn layout_graph(
             activity: (galaxy_activity / count.max(1) as f32).clamp(0.0, 1.0),
             // base réelle du disque où vivent les étoiles ci-dessus :
             // l'impostor lointain s'aligne dessus
-            basis: [
-                [eu.x, eu.y, eu.z],
-                [ev.x, ev.y, ev.z],
-                [en.x, en.y, en.z],
-            ],
+            basis: [[eu.x, eu.y, eu.z], [ev.x, ev.y, ev.z], [en.x, en.y, en.z]],
         });
     }
 
@@ -916,7 +1098,11 @@ pub fn layout_graph(
             }
         }
     }
-    LayoutOutput { stars: stars_out, galaxies: galaxies_out, clusters: clusters_out }
+    LayoutOutput {
+        stars: stars_out,
+        galaxies: galaxies_out,
+        clusters: clusters_out,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -931,7 +1117,11 @@ pub fn galaxy_basis(seed: u64) -> (DVec3, DVec3, DVec3) {
     let phi = std::f64::consts::TAU * hash01(seed ^ 0x9E3779B97F4A7C15);
     let sr = (1.0 - z * z).max(0.0).sqrt();
     let en = DVec3::new(sr * phi.cos(), sr * phi.sin(), z).normalize();
-    let a = if en.x.abs() > 0.8 { DVec3::new(0.0, 1.0, 0.0) } else { DVec3::new(1.0, 0.0, 0.0) };
+    let a = if en.x.abs() > 0.8 {
+        DVec3::new(0.0, 1.0, 0.0)
+    } else {
+        DVec3::new(1.0, 0.0, 0.0)
+    };
     let eu = en.cross(a).normalize();
     let ev = en.cross(eu).normalize();
     (eu, ev, en)
@@ -987,7 +1177,11 @@ pub fn fibonacci_sphere(n: usize, radius: f64) -> Vec<DVec3> {
             let y = 1.0 - 2.0 * k / (n.max(1) as f64);
             let r = (1.0 - y * y).max(0.0).sqrt();
             let theta = golden * i as f64;
-            DVec3::new(radius * r * theta.cos(), radius * y, radius * r * theta.sin())
+            DVec3::new(
+                radius * r * theta.cos(),
+                radius * y,
+                radius * r * theta.sin(),
+            )
         })
         .collect()
 }
@@ -1040,64 +1234,290 @@ fn clamp_to_universe(p: DVec3) -> [f64; 3] {
 /// deviennent lisibles). Une communauté sans affiliation nette garde son
 /// étiquette découverte (communautés émergentes).
 const DOMAINS: &[(&str, &[&str])] = &[
-    ("Intelligence artificielle", &[
-        "ai", "ml", "llm", "gpt", "neural", "deep", "training", "inference", "model", "models",
-        "transformers", "pytorch", "tensorflow", "onnx", "keras", "vision", "nlp", "embeddings",
-        "agents", "agent", "rag", "diffusion", "datasets", "jupyter",  "machine",
-    ]),
-    ("Développement web", &[
-        "web", "javascript", "typescript", "html", "css", "react", "reactjs", "vue", "vuejs",
-        "angular", "svelte", "frontend", "nodejs", "nextjs", "nuxtjs", "vite", "webpack",
-        "browser", "spa", "tailwind", "bootstrap", "wasm", "server-side", "webgl",
-    ]),
-    ("Backend & API", &[
-        "api", "rest", "graphql", "gql", "grpc", "backend", "microservices", "server", "http",
-        "endpoint", "bff", "openapi", "swagger", "webhooks", "json", "ddd",
-    ]),
-    ("Systèmes & langages", &[
-        "rust", "cpp", "csharp", "compiler", "kernel", "linux", "memory", "allocator", "driver",
-        "performance", "asm", "systems", "gc", "interpreter", "syntax", "runtime", "zig", "cpp",
-    ]),
-    ("Cybersécurité", &[
-        "security", "pentest", "cve", "exploit", "malware", "vulnerability", "vulnerabilities",
-        "ctf", "hacking", "fuzzing", "firewall", "encryption", "tls", "osint", "phishing",
-        "forensics", "reversing",
-    ]),
-    ("DevOps & infrastructure", &[
-        "docker", "kubernetes", "terraform", "ansible", "ci", "monitoring", "cloud", "aws",
-        "azure", "gcp", "devops", "helm", "argocd", "prometheus", "grafana", "nginx", "proxy",
-        "serverless", "sre", "automation", "deployment", "observability",
-    ]),
-    ("Bases de données", &[
-        "sql", "database", "postgres", "postgresql", "mysql", "redis", "sqlite", "mongodb",
-        "analytics", "olap", "warehouse", "db", "query", "index", "migration", "postgres",
-    ]),
-    ("Développement de jeux", &[
-        "game", "gamedev", "unity", "unreal", "godot", "games", "sprite", "raylib", "bevy",
-        "pygame", "opengl", "vulkan", "voxel", "shaders", "rpg", "gameplay",
-    ]),
-    ("Mobile", &[
-        "android", "swift", "kotlin", "react-native", "expo", "mobile", "apk", "xcode",
-        "swiftui", "flutter", "ios", "storekit",
-    ]),
-    ("Robotique & IoT", &[
-        "iot", "robot", "robotics", "arduino", "raspberry", "sensor", "mqtt", "embedded",
-        "firmware", "esp32", "raspberrypi", "ros", "actuator", "telemetry",
-    ]),
-    ("Sciences & recherche", &[
-        "science", "physics", "simulation", "research", "paper", "quantum", "math", "mathematics",
-        "statistics", "notebook", "scientific", "bioinformatics", "astronomy", "climate",
-        "genomics", "numerical", "computing",
-    ]),
-    ("Outils de développement", &[
-        "cli", "editor", "terminal", "shell", "vim", "git", "github", "lint", "linter", "devtools",
-        "debugger", "productivity", "tooling", "snippets", "keyboard", "themes", "dotfiles",
-        "automation", "scaffolding", "formatters",
-    ]),
-    ("Design", &[
-        "design", "ui", "ux", "figma", "font", "icons", "theme", "prototyping", "typography",
-        "palette", "css", "animations", "illustration", "graphic", "wireframe", "halo",
-    ]),
+    (
+        "Intelligence artificielle",
+        &[
+            "ai",
+            "ml",
+            "llm",
+            "gpt",
+            "neural",
+            "deep",
+            "training",
+            "inference",
+            "model",
+            "models",
+            "transformers",
+            "pytorch",
+            "tensorflow",
+            "onnx",
+            "keras",
+            "vision",
+            "nlp",
+            "embeddings",
+            "agents",
+            "agent",
+            "rag",
+            "diffusion",
+            "datasets",
+            "jupyter",
+            "machine",
+        ],
+    ),
+    (
+        "Développement web",
+        &[
+            "web",
+            "javascript",
+            "typescript",
+            "html",
+            "css",
+            "react",
+            "reactjs",
+            "vue",
+            "vuejs",
+            "angular",
+            "svelte",
+            "frontend",
+            "nodejs",
+            "nextjs",
+            "nuxtjs",
+            "vite",
+            "webpack",
+            "browser",
+            "spa",
+            "tailwind",
+            "bootstrap",
+            "wasm",
+            "server-side",
+            "webgl",
+        ],
+    ),
+    (
+        "Backend & API",
+        &[
+            "api",
+            "rest",
+            "graphql",
+            "gql",
+            "grpc",
+            "backend",
+            "microservices",
+            "server",
+            "http",
+            "endpoint",
+            "bff",
+            "openapi",
+            "swagger",
+            "webhooks",
+            "json",
+            "ddd",
+        ],
+    ),
+    (
+        "Systèmes & langages",
+        &[
+            "rust",
+            "cpp",
+            "csharp",
+            "compiler",
+            "kernel",
+            "linux",
+            "memory",
+            "allocator",
+            "driver",
+            "performance",
+            "asm",
+            "systems",
+            "gc",
+            "interpreter",
+            "syntax",
+            "runtime",
+            "zig",
+            "cpp",
+        ],
+    ),
+    (
+        "Cybersécurité",
+        &[
+            "security",
+            "pentest",
+            "cve",
+            "exploit",
+            "malware",
+            "vulnerability",
+            "vulnerabilities",
+            "ctf",
+            "hacking",
+            "fuzzing",
+            "firewall",
+            "encryption",
+            "tls",
+            "osint",
+            "phishing",
+            "forensics",
+            "reversing",
+        ],
+    ),
+    (
+        "DevOps & infrastructure",
+        &[
+            "docker",
+            "kubernetes",
+            "terraform",
+            "ansible",
+            "ci",
+            "monitoring",
+            "cloud",
+            "aws",
+            "azure",
+            "gcp",
+            "devops",
+            "helm",
+            "argocd",
+            "prometheus",
+            "grafana",
+            "nginx",
+            "proxy",
+            "serverless",
+            "sre",
+            "automation",
+            "deployment",
+            "observability",
+        ],
+    ),
+    (
+        "Bases de données",
+        &[
+            "sql",
+            "database",
+            "postgres",
+            "postgresql",
+            "mysql",
+            "redis",
+            "sqlite",
+            "mongodb",
+            "analytics",
+            "olap",
+            "warehouse",
+            "db",
+            "query",
+            "index",
+            "migration",
+            "postgres",
+        ],
+    ),
+    (
+        "Développement de jeux",
+        &[
+            "game", "gamedev", "unity", "unreal", "godot", "games", "sprite", "raylib", "bevy",
+            "pygame", "opengl", "vulkan", "voxel", "shaders", "rpg", "gameplay",
+        ],
+    ),
+    (
+        "Mobile",
+        &[
+            "android",
+            "swift",
+            "kotlin",
+            "react-native",
+            "expo",
+            "mobile",
+            "apk",
+            "xcode",
+            "swiftui",
+            "flutter",
+            "ios",
+            "storekit",
+        ],
+    ),
+    (
+        "Robotique & IoT",
+        &[
+            "iot",
+            "robot",
+            "robotics",
+            "arduino",
+            "raspberry",
+            "sensor",
+            "mqtt",
+            "embedded",
+            "firmware",
+            "esp32",
+            "raspberrypi",
+            "ros",
+            "actuator",
+            "telemetry",
+        ],
+    ),
+    (
+        "Sciences & recherche",
+        &[
+            "science",
+            "physics",
+            "simulation",
+            "research",
+            "paper",
+            "quantum",
+            "math",
+            "mathematics",
+            "statistics",
+            "notebook",
+            "scientific",
+            "bioinformatics",
+            "astronomy",
+            "climate",
+            "genomics",
+            "numerical",
+            "computing",
+        ],
+    ),
+    (
+        "Outils de développement",
+        &[
+            "cli",
+            "editor",
+            "terminal",
+            "shell",
+            "vim",
+            "git",
+            "github",
+            "lint",
+            "linter",
+            "devtools",
+            "debugger",
+            "productivity",
+            "tooling",
+            "snippets",
+            "keyboard",
+            "themes",
+            "dotfiles",
+            "automation",
+            "scaffolding",
+            "formatters",
+        ],
+    ),
+    (
+        "Design",
+        &[
+            "design",
+            "ui",
+            "ux",
+            "figma",
+            "font",
+            "icons",
+            "theme",
+            "prototyping",
+            "typography",
+            "palette",
+            "css",
+            "animations",
+            "illustration",
+            "graphic",
+            "wireframe",
+            "halo",
+        ],
+    ),
 ];
 
 /// Sous-domaines par domaine : (nom lisible, signatures). Le premier
@@ -1105,119 +1525,1244 @@ const DOMAINS: &[(&str, &[&str])] = &[
 /// (départage : ratio de couverture, puis nombre de hits, puis ordre).
 /// Base sémantique extensible — pas une liste figée.
 const SUB_DOMAINS: &[(&str, &[(&str, &[&str])])] = &[
-    ("Intelligence artificielle", &[
-        ("LLM & grands modèles de langage", &["llm", "gpt", "llama", "mistral", "gemini", "ollama", "transformers", "tokenizer", "finetuning", "prompt", "prompts", "chatbot", "openai", "anthropic"]),
-        ("Agents IA autonomes", &["agent", "agents", "autonomous", "autogpt", "crewai", "langchain", "langgraph", "tool", "tools", "function-calling", "multi-agent", "mcp"]),
-        ("Vision par ordinateur", &["vision", "yolo", "detection", "segmentation", "ocr", "opencv", "image", "images", "pose", "classification", "resnet", "detr"]),
-        ("Génération d'images & vidéo", &["diffusion", "stable-diffusion", "sdxl", "midjourney", "dalle", "img2img", "text2img", "gan", "comfyui", "aigc", "video-generation"]),
-        ("NLP & traitement du texte", &["nlp", "sentiment", "translation", "summarization", "ner", "bert", "text", "language", "spacy", "tokenization"]),
-        ("RAG & recherche sémantique", &["rag", "retrieval", "embedding", "embeddings", "vectordb", "vector", "semantic", "rerank", "pinecone", "weaviate", "qdrant", "chroma"]),
-        ("Speech & audio", &["speech", "whisper", "tts", "stt", "audio", "voice", "asr", "transcription", "speaker", "vad"]),
-        ("Frameworks ML & entraînement", &["pytorch", "tensorflow", "keras", "jax", "sklearn", "scikit", "xgboost", "lightgbm", "huggingface", "training", "train", "finetune"]),
-        ("Inférence & déploiement de modèles", &["onnx", "tensorrt", "inference", "serving", "triton", "vllm", "llamacpp", "quantization", "gguf", "deployment", "fastapi"]),
-        ("Datasets & évaluation", &["dataset", "datasets", "benchmark", "evaluation", "evals", "leaderboard", "huggingface"]),
-    ]),
-    ("Développement web", &[
-        ("React & Next.js", &["react", "reactjs", "react-native", "hooks", "jsx", "nextjs", "remix", "redux", "zustand"]),
-        ("Vue & Nuxt", &["vue", "vuejs", "nuxt", "nuxtjs", "pinia", "vuetify"]),
-        ("Angular & Svelte", &["angular", "svelte", "sveltekit", "rxjs"]),
-        ("CSS, Tailwind & design systems", &["tailwind", "css", "bootstrap", "sass", "scss", "postcss", "design-system", "storybook", "ui", "components"]),
-        ("Build, bundlers & tooling", &["vite", "webpack", "rollup", "esbuild", "swc", "babel", "turbopack", "parcel", "npm", "yarn", "pnpm"]),
-        ("WebGL, 3D & shaders", &["webgl", "threejs", "babylonjs", "shader", "shaders", "canvas", "3d", "glsl", "dx11", "vulkan"]),
-        ("WebAssembly", &["wasm", "webassembly", "wasi", "emscripten"]),
-        ("PWA & APIs web", &["pwa", "service-worker", "serviceworker", "offline", "manifest", "web-api", "webapi", "fetch", "websocket", "websockets"]),
-    ]),
-    ("Backend & API", &[
-        ("REST & HTTP", &["rest", "restful", "http", "endpoint", "endpoints", "openapi", "swagger", "fastapi", "flask", "expressjs", "django"]),
-        ("GraphQL", &["graphql", "gql", "apollo", "relay", "resolvers", "schema"]),
-        ("gRPC & protobuf", &["grpc", "protobuf", "proto", "rpc"]),
-        ("Microservices & messaging", &["microservices", "message", "messages", "queue", "queues", "kafka", "rabbitmq", "redis", "event-driven", "eventbus", "webhooks"]),
-        ("Auth & identité", &["auth", "authentication", "oauth", "jwt", "oidc", "saml", "sso", "identity", "login", "password"]),
-        ("Bases de données & ORM", &["orm", "prisma", "typeorm", "sequelize", "sqlalchemy", "migration", "migrations", "sql", "query", "schema"]),
-    ]),
-    ("Systèmes & langages", &[
-        ("Compilateurs & langages", &["compiler", "compilers", "lexer", "parser", "ast", "llvm", "interpreter", "vm", "bytecode", "jit", "wasm"]),
-        ("Rust & performance système", &["rust", "cargo", "async", "tokio", "memory", "unsafe", "allocator", "performance", "benchmark", "profiling"]),
-        ("C, C++ & embarqué bas niveau", &["cpp", "c", "kernel", "driver", "drivers", "embedded", "firmware", "asm", "assembly", "baremetal", "syscall"]),
-        (".NET & C#", &["csharp", "dotnet", "aspnet", "blazor", "wpf", "winforms", "nuget"]),
-        ("Systèmes d'exploitation", &["kernel", "linux", "os", "scheduler", "syscall", "filesystem", "bootloader", "driver"]),
-        ("Runtime & garbage collection", &["runtime", "gc", "garbage", "allocator", "memory", "profiler", "jvm", "vm"]),
-        ("Réseau système & protocoles", &["tcp", "udp", "socket", "sockets", "protocol", "protocols", "packet", "pcap", "networking"]),
-    ]),
-    ("Cybersécurité", &[
-        ("Pentest & CTF", &["pentest", "ctf", "hacking", "hacker", "exploit", "exploits", "payload", "shellcode", "redteam", "red-team", "writeup"]),
-        ("Malware & analyse", &["malware", "ransomware", "trojan", "keylogger", "botnet", "reverse", "reversing", "ida", "ghidra", "disassembler", "forensics"]),
-        ("Vulnérabilités & CVE", &["cve", "vulnerability", "vulnerabilities", "cwe", "patch", "0day", "zero-day", "advisory"]),
-        ("Cryptographie & identité", &["crypto", "cryptography", "encryption", "decryption", "aes", "rsa", "tls", "ssl", "certificate", "hash", "hashing", "blockchain"]),
-        ("Sécurité réseau & web", &["firewall", "ids", "ips", "waf", "proxy", "vpn", "siem", "soc", "phishing", "osint", "owasp", "xss", "csrf", "sqli"]),
-        ("Bug bounty & défense", &["bounty", "hardening", "sandbox", "honeypot", "audit", "scanning", "nmap", "metasploit", "burpsuite"]),
-    ]),
-    ("DevOps & infrastructure", &[
-        ("Conteneurs & orchestration", &["docker", "dockerfile", "container", "containers", "kubernetes", "k8s", "helm", "compose", "podman", "containerd"]),
-        ("Infrastructure as code", &["terraform", "ansible", "puppet", "chef", "iac", "cloudformation", "pulumi", "vagrant"]),
-        ("CI/CD & déploiement", &["ci", "cd", "cicd", "pipeline", "pipelines", "github-actions", "gitlab-ci", "jenkins", "argocd", "argo", "flux", "deployment", "deploy", "rollout", "canary"]),
-        ("Cloud & hébergement", &["aws", "azure", "gcp", "cloud", "serverless", "lambda", "ec2", "s3", "heroku", "vercel", "netlify", "nginx", "apache", "caddy", "traefik"]),
-        ("Observabilité & monitoring", &["monitoring", "observability", "prometheus", "grafana", "metrics", "logging", "logs", "tracing", "jaeger", "datadog", "splunk", "elk", "alerting", "slo", "sla"]),
-        ("GitOps & plateformes", &["gitops", "argocd", "flux", "internal-developer-platform", "backstage", "platform-engineering"]),
-    ]),
-    ("Bases de données", &[
-        ("SQL relationnel", &["sql", "postgres", "postgresql", "mysql", "mariadb", "sqlite", "cockroachdb", "mssql", "oracle", "plsql"]),
-        ("NoSQL & documents", &["nosql", "mongodb", "mongo", "couchdb", "dynamodb", "document", "documents", "firestore"]),
-        ("Clé-valeur & cache", &["redis", "memcached", "valkey", "cache", "caching", "kv", "key-value"]),
-        ("Recherche & vectoriel", &["elasticsearch", "opensearch", "solr", "lucene", "meilisearch", "typesense", "algolia", "vector", "vectordb", "pgvector", "milvus", "weaviate", "qdrant"]),
-        ("OLAP & data warehouse", &["olap", "clickhouse", "duckdb", "snowflake", "bigquery", "redshift", "databricks", "spark", "hadoop", "warehouse", "analytics", "etl", "dbt"]),
-        ("Streaming & séries temporelles", &["timeseries", "timeseries", "influxdb", "kafka", "pulsar", "streaming", "prometheus", "tsdb"]),
-        ("Graphe & ORM", &["graph", "neo4j", "arangodb", "janusgraph", "dgraph", "orm", "prisma", "sqlalchemy", "typeorm", "sequelize", "mongoose"]),
-    ]),
-    ("Développement de jeux", &[
-        ("Moteurs de jeu", &["unity", "unreal", "godot", "bevy", "raylib", "love2d", "phaser", "cocos2d", "cryengine", "defold"]),
-        ("Gameplay & mécaniques", &["gameplay", "rpg", "roguelike", "metroidvania", "platformer", "shooter", "fighting", "puzzle", "ai", "npc", "quests", "inventory", "crafting"]),
-        ("Graphismes & shaders", &["shaders", "shader", "glsl", "hlsl", "sprite", "sprites", "voxel", "voxels", "opengl", "vulkan", "directx", "rendering", "renderer", "lighting", "post-processing"]),
-        ("Physique & animation", &["physics", "box2d", "bullet", "rapier", "animation", "animations", "skeletal", "rigging", "ik"]),
-        ("Audio & musique", &["audio", "music", "sound", "sfx", "fmod", "wwise", "midi"]),
-        ("Multijoueur & réseau", &["multiplayer", "netcode", "networking", "sockets", "lan", "dedicated-server", "p2p", "matchmaking"]),
-        ("Outils & level design", &["level", "editor", "tilemap", "tileset", "map-editor", "modding", "mods", "assets", "sprites"]),
-    ]),
-    ("Mobile", &[
-        ("Android & Kotlin", &["android", "kotlin", "jetpack", "compose", "gradle", "apk", "aab", "room", "coroutines"]),
-        ("iOS & Swift", &["ios", "swift", "swiftui", "uikit", "xcode", "appstore", "storekit", "combine", "core-data", "widgetkit"]),
-        ("Cross-platform", &["flutter", "dart", "react-native", "expo", "ionic", "capacitor", "cordova", "xamarin", "qt"]),
-        ("UI mobile & composants", &["material", "material-design", "cupertino", "widgets", "components", "navigation", "animations"]),
-    ]),
-    ("Robotique & IoT", &[
-        ("Cartes & microcontrôleurs", &["arduino", "esp32", "esp8266", "raspberrypi", "raspberry", "stm32", "pico", "fpga", "verilog", "vhdl"]),
-        ("ROS & robotique", &["ros", "ros2", "gazebo", "moveit", "slam", "navigation", "lidar", "robot", "robotics", "arm", "manipulator", "drone", "drones", "uav", "px4"]),
-        ("Capteurs & actionneurs", &["sensor", "sensors", "actuator", "imu", "gps", "telemetry", "mqtt", "modbus", "can-bus", "i2c", "spi"]),
-        ("IoT & domotique", &["iot", "homeassistant", "homekit", "mqtt", "zigbee", "z-wave", "matter", "smart-home", "embedded"]),
-    ]),
-    ("Sciences & recherche", &[
-        ("Physique & simulation", &["physics", "simulation", "simulator", "quantum", "molecular", "dynamics", "fem", "monte-carlo", "cuda", "gpu"]),
-        ("Mathématiques & algo", &["math", "mathematics", "algorithm", "algorithms", "numerical", "optimization", "graph", "graphs", "combinatorics", "cryptography"]),
-        ("Data science & stats", &["statistics", "statistical", "pandas", "numpy", "scipy", "matplotlib", "data-analysis", "visualization", "data-visualization", "jupyter", "notebook"]),
-        ("Bio-informatique & santé", &["bioinformatics", "genomics", "dna", "protein", "biopython", "health", "medical", "imaging", "radiology", "dicom"]),
-        ("Climat & environnement", &["climate", "weather", "environment", "carbon", "sustainability", "remote-sensing", "satellite", "gis"]),
-        ("Astronomie", &["astronomy", "astrophysics", "telescope", "nasa", "space", "orbital", "satellite", "fits"]),
-        ("Recherche reproductible", &["paper", "papers", "latex", "citation", "reproducible", "experiment", "experiments", "benchmark"]),
-    ]),
-    ("Outils de développement", &[
-        ("Éditeurs & IDE", &["vim", "neovim", "vscode", "idea", "jetbrains", "editor", "ide", "lsp", "language-server", "extension", "extensions", "plugin", "plugins"]),
-        ("Terminal & shell", &["terminal", "shell", "zsh", "bash", "fish", "tmux", "alacritty", "iterm", "warp", "wezterm", "cli", "tui"]),
-        ("Git & GitHub", &["git", "github", "gitlab", "bitbucket", "commit", "hooks", "actions", "workflows", "pr", "pull-request", "branch"]),
-        ("Qualité & tests", &["linter", "lint", "linting", "formatter", "formatters", "prettier", "eslint", "debugger", "testing", "tests", "unit-test", "e2e", "coverage", "static-analysis"]),
-        ("Productivité & dotfiles", &["dotfiles", "productivity", "snippets", "keyboard", "shortcuts", "automation", "themes", "wallpapers", "macos", "alfred", "raycast"]),
-    ]),
-    ("Design", &[
-        ("UI/UX & prototypage", &["ui", "ux", "figma", "prototype", "prototyping", "wireframe", "wireframes", "user-research", "design-system", "usability"]),
-        ("Typographie & fontes", &["font", "fonts", "typography", "typeface", "glyphs", "variable-fonts"]),
-        ("Icônes & illustrations", &["icons", "icon", "illustration", "illustrations", "svg", "vector", "graphic", "graphics", "logo", "logos"]),
-        ("Thèmes & palettes", &["theme", "themes", "palette", "palettes", "color", "colors", "dark-mode", "css", "tailwind"]),
-        ("Motion & animation", &["animations", "animation", "motion", "lottie", "gsap", "framer-motion", "css-animations", "transitions"]),
-    ]),
+    (
+        "Intelligence artificielle",
+        &[
+            (
+                "LLM & grands modèles de langage",
+                &[
+                    "llm",
+                    "gpt",
+                    "llama",
+                    "mistral",
+                    "gemini",
+                    "ollama",
+                    "transformers",
+                    "tokenizer",
+                    "finetuning",
+                    "prompt",
+                    "prompts",
+                    "chatbot",
+                    "openai",
+                    "anthropic",
+                ],
+            ),
+            (
+                "Agents IA autonomes",
+                &[
+                    "agent",
+                    "agents",
+                    "autonomous",
+                    "autogpt",
+                    "crewai",
+                    "langchain",
+                    "langgraph",
+                    "tool",
+                    "tools",
+                    "function-calling",
+                    "multi-agent",
+                    "mcp",
+                ],
+            ),
+            (
+                "Vision par ordinateur",
+                &[
+                    "vision",
+                    "yolo",
+                    "detection",
+                    "segmentation",
+                    "ocr",
+                    "opencv",
+                    "image",
+                    "images",
+                    "pose",
+                    "classification",
+                    "resnet",
+                    "detr",
+                ],
+            ),
+            (
+                "Génération d'images & vidéo",
+                &[
+                    "diffusion",
+                    "stable-diffusion",
+                    "sdxl",
+                    "midjourney",
+                    "dalle",
+                    "img2img",
+                    "text2img",
+                    "gan",
+                    "comfyui",
+                    "aigc",
+                    "video-generation",
+                ],
+            ),
+            (
+                "NLP & traitement du texte",
+                &[
+                    "nlp",
+                    "sentiment",
+                    "translation",
+                    "summarization",
+                    "ner",
+                    "bert",
+                    "text",
+                    "language",
+                    "spacy",
+                    "tokenization",
+                ],
+            ),
+            (
+                "RAG & recherche sémantique",
+                &[
+                    "rag",
+                    "retrieval",
+                    "embedding",
+                    "embeddings",
+                    "vectordb",
+                    "vector",
+                    "semantic",
+                    "rerank",
+                    "pinecone",
+                    "weaviate",
+                    "qdrant",
+                    "chroma",
+                ],
+            ),
+            (
+                "Speech & audio",
+                &[
+                    "speech",
+                    "whisper",
+                    "tts",
+                    "stt",
+                    "audio",
+                    "voice",
+                    "asr",
+                    "transcription",
+                    "speaker",
+                    "vad",
+                ],
+            ),
+            (
+                "Frameworks ML & entraînement",
+                &[
+                    "pytorch",
+                    "tensorflow",
+                    "keras",
+                    "jax",
+                    "sklearn",
+                    "scikit",
+                    "xgboost",
+                    "lightgbm",
+                    "huggingface",
+                    "training",
+                    "train",
+                    "finetune",
+                ],
+            ),
+            (
+                "Inférence & déploiement de modèles",
+                &[
+                    "onnx",
+                    "tensorrt",
+                    "inference",
+                    "serving",
+                    "triton",
+                    "vllm",
+                    "llamacpp",
+                    "quantization",
+                    "gguf",
+                    "deployment",
+                    "fastapi",
+                ],
+            ),
+            (
+                "Datasets & évaluation",
+                &[
+                    "dataset",
+                    "datasets",
+                    "benchmark",
+                    "evaluation",
+                    "evals",
+                    "leaderboard",
+                    "huggingface",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Développement web",
+        &[
+            (
+                "React & Next.js",
+                &[
+                    "react",
+                    "reactjs",
+                    "react-native",
+                    "hooks",
+                    "jsx",
+                    "nextjs",
+                    "remix",
+                    "redux",
+                    "zustand",
+                ],
+            ),
+            (
+                "Vue & Nuxt",
+                &["vue", "vuejs", "nuxt", "nuxtjs", "pinia", "vuetify"],
+            ),
+            (
+                "Angular & Svelte",
+                &["angular", "svelte", "sveltekit", "rxjs"],
+            ),
+            (
+                "CSS, Tailwind & design systems",
+                &[
+                    "tailwind",
+                    "css",
+                    "bootstrap",
+                    "sass",
+                    "scss",
+                    "postcss",
+                    "design-system",
+                    "storybook",
+                    "ui",
+                    "components",
+                ],
+            ),
+            (
+                "Build, bundlers & tooling",
+                &[
+                    "vite",
+                    "webpack",
+                    "rollup",
+                    "esbuild",
+                    "swc",
+                    "babel",
+                    "turbopack",
+                    "parcel",
+                    "npm",
+                    "yarn",
+                    "pnpm",
+                ],
+            ),
+            (
+                "WebGL, 3D & shaders",
+                &[
+                    "webgl",
+                    "threejs",
+                    "babylonjs",
+                    "shader",
+                    "shaders",
+                    "canvas",
+                    "3d",
+                    "glsl",
+                    "dx11",
+                    "vulkan",
+                ],
+            ),
+            (
+                "WebAssembly",
+                &["wasm", "webassembly", "wasi", "emscripten"],
+            ),
+            (
+                "PWA & APIs web",
+                &[
+                    "pwa",
+                    "service-worker",
+                    "serviceworker",
+                    "offline",
+                    "manifest",
+                    "web-api",
+                    "webapi",
+                    "fetch",
+                    "websocket",
+                    "websockets",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Backend & API",
+        &[
+            (
+                "REST & HTTP",
+                &[
+                    "rest",
+                    "restful",
+                    "http",
+                    "endpoint",
+                    "endpoints",
+                    "openapi",
+                    "swagger",
+                    "fastapi",
+                    "flask",
+                    "expressjs",
+                    "django",
+                ],
+            ),
+            (
+                "GraphQL",
+                &["graphql", "gql", "apollo", "relay", "resolvers", "schema"],
+            ),
+            ("gRPC & protobuf", &["grpc", "protobuf", "proto", "rpc"]),
+            (
+                "Microservices & messaging",
+                &[
+                    "microservices",
+                    "message",
+                    "messages",
+                    "queue",
+                    "queues",
+                    "kafka",
+                    "rabbitmq",
+                    "redis",
+                    "event-driven",
+                    "eventbus",
+                    "webhooks",
+                ],
+            ),
+            (
+                "Auth & identité",
+                &[
+                    "auth",
+                    "authentication",
+                    "oauth",
+                    "jwt",
+                    "oidc",
+                    "saml",
+                    "sso",
+                    "identity",
+                    "login",
+                    "password",
+                ],
+            ),
+            (
+                "Bases de données & ORM",
+                &[
+                    "orm",
+                    "prisma",
+                    "typeorm",
+                    "sequelize",
+                    "sqlalchemy",
+                    "migration",
+                    "migrations",
+                    "sql",
+                    "query",
+                    "schema",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Systèmes & langages",
+        &[
+            (
+                "Compilateurs & langages",
+                &[
+                    "compiler",
+                    "compilers",
+                    "lexer",
+                    "parser",
+                    "ast",
+                    "llvm",
+                    "interpreter",
+                    "vm",
+                    "bytecode",
+                    "jit",
+                    "wasm",
+                ],
+            ),
+            (
+                "Rust & performance système",
+                &[
+                    "rust",
+                    "cargo",
+                    "async",
+                    "tokio",
+                    "memory",
+                    "unsafe",
+                    "allocator",
+                    "performance",
+                    "benchmark",
+                    "profiling",
+                ],
+            ),
+            (
+                "C, C++ & embarqué bas niveau",
+                &[
+                    "cpp",
+                    "c",
+                    "kernel",
+                    "driver",
+                    "drivers",
+                    "embedded",
+                    "firmware",
+                    "asm",
+                    "assembly",
+                    "baremetal",
+                    "syscall",
+                ],
+            ),
+            (
+                ".NET & C#",
+                &[
+                    "csharp", "dotnet", "aspnet", "blazor", "wpf", "winforms", "nuget",
+                ],
+            ),
+            (
+                "Systèmes d'exploitation",
+                &[
+                    "kernel",
+                    "linux",
+                    "os",
+                    "scheduler",
+                    "syscall",
+                    "filesystem",
+                    "bootloader",
+                    "driver",
+                ],
+            ),
+            (
+                "Runtime & garbage collection",
+                &[
+                    "runtime",
+                    "gc",
+                    "garbage",
+                    "allocator",
+                    "memory",
+                    "profiler",
+                    "jvm",
+                    "vm",
+                ],
+            ),
+            (
+                "Réseau système & protocoles",
+                &[
+                    "tcp",
+                    "udp",
+                    "socket",
+                    "sockets",
+                    "protocol",
+                    "protocols",
+                    "packet",
+                    "pcap",
+                    "networking",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Cybersécurité",
+        &[
+            (
+                "Pentest & CTF",
+                &[
+                    "pentest",
+                    "ctf",
+                    "hacking",
+                    "hacker",
+                    "exploit",
+                    "exploits",
+                    "payload",
+                    "shellcode",
+                    "redteam",
+                    "red-team",
+                    "writeup",
+                ],
+            ),
+            (
+                "Malware & analyse",
+                &[
+                    "malware",
+                    "ransomware",
+                    "trojan",
+                    "keylogger",
+                    "botnet",
+                    "reverse",
+                    "reversing",
+                    "ida",
+                    "ghidra",
+                    "disassembler",
+                    "forensics",
+                ],
+            ),
+            (
+                "Vulnérabilités & CVE",
+                &[
+                    "cve",
+                    "vulnerability",
+                    "vulnerabilities",
+                    "cwe",
+                    "patch",
+                    "0day",
+                    "zero-day",
+                    "advisory",
+                ],
+            ),
+            (
+                "Cryptographie & identité",
+                &[
+                    "crypto",
+                    "cryptography",
+                    "encryption",
+                    "decryption",
+                    "aes",
+                    "rsa",
+                    "tls",
+                    "ssl",
+                    "certificate",
+                    "hash",
+                    "hashing",
+                    "blockchain",
+                ],
+            ),
+            (
+                "Sécurité réseau & web",
+                &[
+                    "firewall", "ids", "ips", "waf", "proxy", "vpn", "siem", "soc", "phishing",
+                    "osint", "owasp", "xss", "csrf", "sqli",
+                ],
+            ),
+            (
+                "Bug bounty & défense",
+                &[
+                    "bounty",
+                    "hardening",
+                    "sandbox",
+                    "honeypot",
+                    "audit",
+                    "scanning",
+                    "nmap",
+                    "metasploit",
+                    "burpsuite",
+                ],
+            ),
+        ],
+    ),
+    (
+        "DevOps & infrastructure",
+        &[
+            (
+                "Conteneurs & orchestration",
+                &[
+                    "docker",
+                    "dockerfile",
+                    "container",
+                    "containers",
+                    "kubernetes",
+                    "k8s",
+                    "helm",
+                    "compose",
+                    "podman",
+                    "containerd",
+                ],
+            ),
+            (
+                "Infrastructure as code",
+                &[
+                    "terraform",
+                    "ansible",
+                    "puppet",
+                    "chef",
+                    "iac",
+                    "cloudformation",
+                    "pulumi",
+                    "vagrant",
+                ],
+            ),
+            (
+                "CI/CD & déploiement",
+                &[
+                    "ci",
+                    "cd",
+                    "cicd",
+                    "pipeline",
+                    "pipelines",
+                    "github-actions",
+                    "gitlab-ci",
+                    "jenkins",
+                    "argocd",
+                    "argo",
+                    "flux",
+                    "deployment",
+                    "deploy",
+                    "rollout",
+                    "canary",
+                ],
+            ),
+            (
+                "Cloud & hébergement",
+                &[
+                    "aws",
+                    "azure",
+                    "gcp",
+                    "cloud",
+                    "serverless",
+                    "lambda",
+                    "ec2",
+                    "s3",
+                    "heroku",
+                    "vercel",
+                    "netlify",
+                    "nginx",
+                    "apache",
+                    "caddy",
+                    "traefik",
+                ],
+            ),
+            (
+                "Observabilité & monitoring",
+                &[
+                    "monitoring",
+                    "observability",
+                    "prometheus",
+                    "grafana",
+                    "metrics",
+                    "logging",
+                    "logs",
+                    "tracing",
+                    "jaeger",
+                    "datadog",
+                    "splunk",
+                    "elk",
+                    "alerting",
+                    "slo",
+                    "sla",
+                ],
+            ),
+            (
+                "GitOps & plateformes",
+                &[
+                    "gitops",
+                    "argocd",
+                    "flux",
+                    "internal-developer-platform",
+                    "backstage",
+                    "platform-engineering",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Bases de données",
+        &[
+            (
+                "SQL relationnel",
+                &[
+                    "sql",
+                    "postgres",
+                    "postgresql",
+                    "mysql",
+                    "mariadb",
+                    "sqlite",
+                    "cockroachdb",
+                    "mssql",
+                    "oracle",
+                    "plsql",
+                ],
+            ),
+            (
+                "NoSQL & documents",
+                &[
+                    "nosql",
+                    "mongodb",
+                    "mongo",
+                    "couchdb",
+                    "dynamodb",
+                    "document",
+                    "documents",
+                    "firestore",
+                ],
+            ),
+            (
+                "Clé-valeur & cache",
+                &[
+                    "redis",
+                    "memcached",
+                    "valkey",
+                    "cache",
+                    "caching",
+                    "kv",
+                    "key-value",
+                ],
+            ),
+            (
+                "Recherche & vectoriel",
+                &[
+                    "elasticsearch",
+                    "opensearch",
+                    "solr",
+                    "lucene",
+                    "meilisearch",
+                    "typesense",
+                    "algolia",
+                    "vector",
+                    "vectordb",
+                    "pgvector",
+                    "milvus",
+                    "weaviate",
+                    "qdrant",
+                ],
+            ),
+            (
+                "OLAP & data warehouse",
+                &[
+                    "olap",
+                    "clickhouse",
+                    "duckdb",
+                    "snowflake",
+                    "bigquery",
+                    "redshift",
+                    "databricks",
+                    "spark",
+                    "hadoop",
+                    "warehouse",
+                    "analytics",
+                    "etl",
+                    "dbt",
+                ],
+            ),
+            (
+                "Streaming & séries temporelles",
+                &[
+                    "timeseries",
+                    "timeseries",
+                    "influxdb",
+                    "kafka",
+                    "pulsar",
+                    "streaming",
+                    "prometheus",
+                    "tsdb",
+                ],
+            ),
+            (
+                "Graphe & ORM",
+                &[
+                    "graph",
+                    "neo4j",
+                    "arangodb",
+                    "janusgraph",
+                    "dgraph",
+                    "orm",
+                    "prisma",
+                    "sqlalchemy",
+                    "typeorm",
+                    "sequelize",
+                    "mongoose",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Développement de jeux",
+        &[
+            (
+                "Moteurs de jeu",
+                &[
+                    "unity",
+                    "unreal",
+                    "godot",
+                    "bevy",
+                    "raylib",
+                    "love2d",
+                    "phaser",
+                    "cocos2d",
+                    "cryengine",
+                    "defold",
+                ],
+            ),
+            (
+                "Gameplay & mécaniques",
+                &[
+                    "gameplay",
+                    "rpg",
+                    "roguelike",
+                    "metroidvania",
+                    "platformer",
+                    "shooter",
+                    "fighting",
+                    "puzzle",
+                    "ai",
+                    "npc",
+                    "quests",
+                    "inventory",
+                    "crafting",
+                ],
+            ),
+            (
+                "Graphismes & shaders",
+                &[
+                    "shaders",
+                    "shader",
+                    "glsl",
+                    "hlsl",
+                    "sprite",
+                    "sprites",
+                    "voxel",
+                    "voxels",
+                    "opengl",
+                    "vulkan",
+                    "directx",
+                    "rendering",
+                    "renderer",
+                    "lighting",
+                    "post-processing",
+                ],
+            ),
+            (
+                "Physique & animation",
+                &[
+                    "physics",
+                    "box2d",
+                    "bullet",
+                    "rapier",
+                    "animation",
+                    "animations",
+                    "skeletal",
+                    "rigging",
+                    "ik",
+                ],
+            ),
+            (
+                "Audio & musique",
+                &["audio", "music", "sound", "sfx", "fmod", "wwise", "midi"],
+            ),
+            (
+                "Multijoueur & réseau",
+                &[
+                    "multiplayer",
+                    "netcode",
+                    "networking",
+                    "sockets",
+                    "lan",
+                    "dedicated-server",
+                    "p2p",
+                    "matchmaking",
+                ],
+            ),
+            (
+                "Outils & level design",
+                &[
+                    "level",
+                    "editor",
+                    "tilemap",
+                    "tileset",
+                    "map-editor",
+                    "modding",
+                    "mods",
+                    "assets",
+                    "sprites",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Mobile",
+        &[
+            (
+                "Android & Kotlin",
+                &[
+                    "android",
+                    "kotlin",
+                    "jetpack",
+                    "compose",
+                    "gradle",
+                    "apk",
+                    "aab",
+                    "room",
+                    "coroutines",
+                ],
+            ),
+            (
+                "iOS & Swift",
+                &[
+                    "ios",
+                    "swift",
+                    "swiftui",
+                    "uikit",
+                    "xcode",
+                    "appstore",
+                    "storekit",
+                    "combine",
+                    "core-data",
+                    "widgetkit",
+                ],
+            ),
+            (
+                "Cross-platform",
+                &[
+                    "flutter",
+                    "dart",
+                    "react-native",
+                    "expo",
+                    "ionic",
+                    "capacitor",
+                    "cordova",
+                    "xamarin",
+                    "qt",
+                ],
+            ),
+            (
+                "UI mobile & composants",
+                &[
+                    "material",
+                    "material-design",
+                    "cupertino",
+                    "widgets",
+                    "components",
+                    "navigation",
+                    "animations",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Robotique & IoT",
+        &[
+            (
+                "Cartes & microcontrôleurs",
+                &[
+                    "arduino",
+                    "esp32",
+                    "esp8266",
+                    "raspberrypi",
+                    "raspberry",
+                    "stm32",
+                    "pico",
+                    "fpga",
+                    "verilog",
+                    "vhdl",
+                ],
+            ),
+            (
+                "ROS & robotique",
+                &[
+                    "ros",
+                    "ros2",
+                    "gazebo",
+                    "moveit",
+                    "slam",
+                    "navigation",
+                    "lidar",
+                    "robot",
+                    "robotics",
+                    "arm",
+                    "manipulator",
+                    "drone",
+                    "drones",
+                    "uav",
+                    "px4",
+                ],
+            ),
+            (
+                "Capteurs & actionneurs",
+                &[
+                    "sensor",
+                    "sensors",
+                    "actuator",
+                    "imu",
+                    "gps",
+                    "telemetry",
+                    "mqtt",
+                    "modbus",
+                    "can-bus",
+                    "i2c",
+                    "spi",
+                ],
+            ),
+            (
+                "IoT & domotique",
+                &[
+                    "iot",
+                    "homeassistant",
+                    "homekit",
+                    "mqtt",
+                    "zigbee",
+                    "z-wave",
+                    "matter",
+                    "smart-home",
+                    "embedded",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Sciences & recherche",
+        &[
+            (
+                "Physique & simulation",
+                &[
+                    "physics",
+                    "simulation",
+                    "simulator",
+                    "quantum",
+                    "molecular",
+                    "dynamics",
+                    "fem",
+                    "monte-carlo",
+                    "cuda",
+                    "gpu",
+                ],
+            ),
+            (
+                "Mathématiques & algo",
+                &[
+                    "math",
+                    "mathematics",
+                    "algorithm",
+                    "algorithms",
+                    "numerical",
+                    "optimization",
+                    "graph",
+                    "graphs",
+                    "combinatorics",
+                    "cryptography",
+                ],
+            ),
+            (
+                "Data science & stats",
+                &[
+                    "statistics",
+                    "statistical",
+                    "pandas",
+                    "numpy",
+                    "scipy",
+                    "matplotlib",
+                    "data-analysis",
+                    "visualization",
+                    "data-visualization",
+                    "jupyter",
+                    "notebook",
+                ],
+            ),
+            (
+                "Bio-informatique & santé",
+                &[
+                    "bioinformatics",
+                    "genomics",
+                    "dna",
+                    "protein",
+                    "biopython",
+                    "health",
+                    "medical",
+                    "imaging",
+                    "radiology",
+                    "dicom",
+                ],
+            ),
+            (
+                "Climat & environnement",
+                &[
+                    "climate",
+                    "weather",
+                    "environment",
+                    "carbon",
+                    "sustainability",
+                    "remote-sensing",
+                    "satellite",
+                    "gis",
+                ],
+            ),
+            (
+                "Astronomie",
+                &[
+                    "astronomy",
+                    "astrophysics",
+                    "telescope",
+                    "nasa",
+                    "space",
+                    "orbital",
+                    "satellite",
+                    "fits",
+                ],
+            ),
+            (
+                "Recherche reproductible",
+                &[
+                    "paper",
+                    "papers",
+                    "latex",
+                    "citation",
+                    "reproducible",
+                    "experiment",
+                    "experiments",
+                    "benchmark",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Outils de développement",
+        &[
+            (
+                "Éditeurs & IDE",
+                &[
+                    "vim",
+                    "neovim",
+                    "vscode",
+                    "idea",
+                    "jetbrains",
+                    "editor",
+                    "ide",
+                    "lsp",
+                    "language-server",
+                    "extension",
+                    "extensions",
+                    "plugin",
+                    "plugins",
+                ],
+            ),
+            (
+                "Terminal & shell",
+                &[
+                    "terminal",
+                    "shell",
+                    "zsh",
+                    "bash",
+                    "fish",
+                    "tmux",
+                    "alacritty",
+                    "iterm",
+                    "warp",
+                    "wezterm",
+                    "cli",
+                    "tui",
+                ],
+            ),
+            (
+                "Git & GitHub",
+                &[
+                    "git",
+                    "github",
+                    "gitlab",
+                    "bitbucket",
+                    "commit",
+                    "hooks",
+                    "actions",
+                    "workflows",
+                    "pr",
+                    "pull-request",
+                    "branch",
+                ],
+            ),
+            (
+                "Qualité & tests",
+                &[
+                    "linter",
+                    "lint",
+                    "linting",
+                    "formatter",
+                    "formatters",
+                    "prettier",
+                    "eslint",
+                    "debugger",
+                    "testing",
+                    "tests",
+                    "unit-test",
+                    "e2e",
+                    "coverage",
+                    "static-analysis",
+                ],
+            ),
+            (
+                "Productivité & dotfiles",
+                &[
+                    "dotfiles",
+                    "productivity",
+                    "snippets",
+                    "keyboard",
+                    "shortcuts",
+                    "automation",
+                    "themes",
+                    "wallpapers",
+                    "macos",
+                    "alfred",
+                    "raycast",
+                ],
+            ),
+        ],
+    ),
+    (
+        "Design",
+        &[
+            (
+                "UI/UX & prototypage",
+                &[
+                    "ui",
+                    "ux",
+                    "figma",
+                    "prototype",
+                    "prototyping",
+                    "wireframe",
+                    "wireframes",
+                    "user-research",
+                    "design-system",
+                    "usability",
+                ],
+            ),
+            (
+                "Typographie & fontes",
+                &[
+                    "font",
+                    "fonts",
+                    "typography",
+                    "typeface",
+                    "glyphs",
+                    "variable-fonts",
+                ],
+            ),
+            (
+                "Icônes & illustrations",
+                &[
+                    "icons",
+                    "icon",
+                    "illustration",
+                    "illustrations",
+                    "svg",
+                    "vector",
+                    "graphic",
+                    "graphics",
+                    "logo",
+                    "logos",
+                ],
+            ),
+            (
+                "Thèmes & palettes",
+                &[
+                    "theme",
+                    "themes",
+                    "palette",
+                    "palettes",
+                    "color",
+                    "colors",
+                    "dark-mode",
+                    "css",
+                    "tailwind",
+                ],
+            ),
+            (
+                "Motion & animation",
+                &[
+                    "animations",
+                    "animation",
+                    "motion",
+                    "lottie",
+                    "gsap",
+                    "framer-motion",
+                    "css-animations",
+                    "transitions",
+                ],
+            ),
+        ],
+    ),
 ];
 
 /// Affiliation d'une communauté à un domaine : compte les membres dont les
 /// tokens de texte/one-hot rencontrent la liste de signatures. Renvoie le
 /// domaine majoritaire si au moins `min_ratio` des membres y touchent.
+#[cfg(test)]
 fn domain_of(repos: &[RepoFeatures], members: &[usize]) -> Option<(&'static str, f32, usize)> {
     if members.is_empty() {
         return None;
@@ -1232,7 +2777,10 @@ fn domain_of(repos: &[RepoFeatures], members: &[usize]) -> Option<(&'static str,
 
 /// Même scoring de domaine, sur des tokens déjà calculés (partagé avec
 /// la recherche de sous-domaine pour ne pas re-tokeniser les membres).
-fn domain_of_toks(toks: &[std::collections::HashSet<String>], n: usize) -> Option<(&'static str, f32, usize)> {
+fn domain_of_toks(
+    toks: &[std::collections::HashSet<String>],
+    n: usize,
+) -> Option<(&'static str, f32, usize)> {
     let mut best: Option<(&'static str, f32, usize)> = None;
     for (name, signatures) in DOMAINS {
         let sigs: std::collections::HashSet<&str> = signatures.iter().copied().collect();
@@ -1258,7 +2806,11 @@ fn domain_of_toks(toks: &[std::collections::HashSet<String>], n: usize) -> Optio
 
 /// Sous-thème d'un domaine : premier sous-domaine de `SUB_DOMAINS` couvrant
 /// au moins 25 % des membres (départage ratio > hits > ordre).
-fn sub_domain_of(domain: &str, toks: &[std::collections::HashSet<String>], n: usize) -> Option<&'static str> {
+fn sub_domain_of(
+    domain: &str,
+    toks: &[std::collections::HashSet<String>],
+    n: usize,
+) -> Option<&'static str> {
     let subs: &[(&str, &[&str])] = SUB_DOMAINS
         .iter()
         .find(|(d, _)| *d == domain)
@@ -1330,16 +2882,29 @@ fn top_keywords(repos: &[RepoFeatures], members: &[usize], k: usize) -> Vec<Stri
         }
     }
     let mut v: Vec<(String, f32)> = counts.into_iter().collect();
-    v.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+    v.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.0.cmp(&b.0))
+    });
     v.truncate(k);
     v.into_iter().map(|(t, _)| t).collect()
 }
 
 /// Construit l'étoile (propriétés visuelles dérivées des métriques réelles).
-pub fn make_star(r: &RepoFeatures, pos: [f64; 3], community: CommunityId, cluster: ClusterId) -> Star {
+pub fn make_star(
+    r: &RepoFeatures,
+    pos: [f64; 3],
+    community: CommunityId,
+    cluster: ClusterId,
+) -> Star {
     // taille : échelle logarithmique de la popularité historique
     let size = (1.0 + (r.stars as f64 + 1.0).log10() * 2.2).min(14.0) as f32;
-    let color_rgb = r.language.as_deref().map(gu_data_model::language_color).unwrap_or([0x8a, 0x8f, 0x98]);
+    let color_rgb = r
+        .language
+        .as_deref()
+        .map(gu_data_model::language_color)
+        .unwrap_or([0x8a, 0x8f, 0x98]);
     // luminosité : croissance récente (log), clampée
     let intensity = (0.15 + r.growth.clamp(0.0, 6.0) * 0.16).min(1.2);
     // pulsation : activité récente
@@ -1405,7 +2970,14 @@ mod tests {
                     id,
                     name: format!("org{ti}/repo{j}"),
                     text,
-                    language: Some(match ti { 0 => "Python", 1 => "TypeScript", _ => "Rust" }.into()),
+                    language: Some(
+                        match ti {
+                            0 => "Python",
+                            1 => "TypeScript",
+                            _ => "Rust",
+                        }
+                        .into(),
+                    ),
                     stars: (j as u64 * 37 + ti as u64 * 1000) % 90000,
                     forks: j as u32 * 3,
                     open_issues: j as u32,
@@ -1426,7 +2998,8 @@ mod tests {
         // blob IA avec forte dominante LLM
         let mut repos = synth_repos();
         for r in repos.iter_mut().take(40) {
-            r.text = "llm gpt llama transformers prompt chatbot inference vllm ollama tokenizer".into();
+            r.text =
+                "llm gpt llama transformers prompt chatbot inference vllm ollama tokenizer".into();
         }
         let toks: Vec<std::collections::HashSet<String>> = (0..40)
             .map(|i| tokenize(&repos[i].text).into_iter().collect())
@@ -1475,8 +3048,19 @@ mod tests {
     #[test]
     fn tokenize_tue_le_bruit_github() {
         let t = tokenize("https code plus awesome learning skills repository");
-        for w in ["https", "code", "plus", "awesome", "learning", "skills", "repository"] {
-            assert!(!t.contains(&w.to_string()), "« {w} » doit être filtré : {t:?}");
+        for w in [
+            "https",
+            "code",
+            "plus",
+            "awesome",
+            "learning",
+            "skills",
+            "repository",
+        ] {
+            assert!(
+                !t.contains(&w.to_string()),
+                "« {w} » doit être filtré : {t:?}"
+            );
         }
     }
 
@@ -1486,7 +3070,11 @@ mod tests {
         assert!(t.contains(&"dotnet".to_string()), "{t:?}");
         assert!(t.contains(&"aspnet".to_string()));
         // « monsite.net » ne doit PAS produire un dotnet parasite
-        assert_eq!(t.iter().filter(|x| x.as_str() == "dotnet").count(), 1, "{t:?}");
+        assert_eq!(
+            t.iter().filter(|x| x.as_str() == "dotnet").count(),
+            1,
+            "{t:?}"
+        );
     }
 
     #[test]
@@ -1512,7 +3100,10 @@ Copyright 2026 Someone
         assert!(!c.contains("Copyright"), "{c:?}");
         // le TITRE du projet est du texte légitime, il doit être conservé
         assert!(c.contains("Project"), "titre conservé : {c:?}");
-        assert!(c.contains("parse data quickly") || c.contains("parse data quickly."), "soudure du lien corrigée : {c:?}");
+        assert!(
+            c.contains("parse data quickly") || c.contains("parse data quickly."),
+            "soudure du lien corrigée : {c:?}"
+        );
     }
 
     #[test]
@@ -1525,14 +3116,17 @@ Copyright 2026 Someone
         // topics ×4, séparateurs normalisés en espaces
         assert_eq!(count("machine"), 4);
         assert_eq!(count("learning"), 4);
-        assert_eq!(count("llm") >= 4, true);
+        assert!(count("llm") >= 4);
         // readme nettoyé ×1
         let readme = "*Stars: 1k*\n\n```js\nbad()\n```\nReal prose about tensors.\n";
         let t2 = compose_text("réel", Some(readme), &topics);
         assert!(t2.contains("prose"));
         assert!(t2.contains("tensors"));
         assert!(!t2.contains("bad()"), "{t2:?}");
-        assert!(!t2.contains("*"), "les marqueurs d'emphase disparaissent : {t2:?}");
+        assert!(
+            !t2.contains("*"),
+            "les marqueurs d'emphase disparaissent : {t2:?}"
+        );
     }
 
     #[test]
@@ -1576,7 +3170,11 @@ Copyright 2026 Someone
             }
         }
         // les trois blobs synthétiques doivent porter leur DOMAINE
-        let labels = out.galaxies.iter().map(|g| g.label.as_str()).collect::<Vec<_>>();
+        let labels = out
+            .galaxies
+            .iter()
+            .map(|g| g.label.as_str())
+            .collect::<Vec<_>>();
         let has = |frag: &str| labels.iter().any(|l| l.starts_with(frag));
         assert!(has("Intelligence artificielle"), "domains: {labels:?}");
         assert!(has("Développement web"), "domains: {labels:?}");
@@ -1585,7 +3183,11 @@ Copyright 2026 Someone
         let mut uniq = labels.clone();
         uniq.sort();
         uniq.dedup();
-        assert_eq!(uniq.len(), labels.len(), "doublons d'étiquettes : {labels:?}");
+        assert_eq!(
+            uniq.len(),
+            labels.len(),
+            "doublons d'étiquettes : {labels:?}"
+        );
         // les mots-clés sont exposés pour l'affichage
         for g in &out.galaxies {
             assert!(!g.keywords.is_empty(), "keywords vides pour {g:?}");

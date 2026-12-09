@@ -1,9 +1,9 @@
 //! Benches caméra : boucle update, transitions de vol, picking ray.
 //! Lancer : cargo bench -p gu-camera
 
-use criterion::{criterion_group, criterion_main, Criterion};
-use gu_camera::{CameraRig, InputState};
+use criterion::{Criterion, criterion_group, criterion_main};
 use glam::DVec3;
+use gu_camera::{CameraRig, InputState};
 
 fn c(c: &mut Criterion) {
     let mut g = c.benchmark_group("camera");

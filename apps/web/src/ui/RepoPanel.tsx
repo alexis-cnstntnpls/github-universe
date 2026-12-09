@@ -121,6 +121,12 @@ export default function RepoPanel({ repoId, onClose }: Props) {
             </div>
           </div>
 
+          <div className={repo.is_fresh ? 'coverage fresh' : 'coverage stale'}>
+            {repo.is_fresh ? '● Données GitHub fraîches' : '○ Dernier snapshot disponible'}
+            {' · '}{repo.source}
+            {' · observé '}{rel(repo.observed_at)}
+          </div>
+
           <div className="tabs" role="tablist">
             <button role="tab" aria-selected={tab === 'overview'} className={tab === 'overview' ? 'tab on' : 'tab'} onClick={() => setTab('overview')}>Vue d'ensemble</button>
             <button role="tab" aria-selected={tab === 'activity'} className={tab === 'activity' ? 'tab on' : 'tab'} onClick={() => setTab('activity')}>Activité</button>

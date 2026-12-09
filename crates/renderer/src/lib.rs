@@ -22,8 +22,10 @@ pub const MAX_TILE_SLOTS: usize = 768;
 pub const TILE_UNIFORM_ALIGN: u64 = 256; // alignement des offsets dynamiques
 pub const SCENE_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub const DEPTH_FORMAT: TextureFormat = TextureFormat::Depth32Float;
-pub const BLOOM_LEVELS: u32 = 4;
-/// Météores dessinés par le fond (couloirs célestes, voir `bg.wgsl`).
+// Deux niveaux suffisent pour les halos stellaires. Quatre niveaux ajoutaient
+// huit passes plein écran et divisaient les FPS sur les GPU intégrés.
+pub const BLOOM_LEVELS: u32 = 2;
+/// Huit météores, deux comètes lointaines et six corps orbitaux.
 pub const MAX_METEORS: usize = 16;
 
 /// Un météore pour le fond : trajectoire = arc de grand cercle tête → queue.
@@ -62,9 +64,10 @@ pub struct SysUniform {
     pub right: [f32; 4],
     pub up: [f32; 4],
     pub fwd: [f32; 4],
-    pub params: [f32; 4], // x = fondu, y = nb planètes, z/w inutilisés
+    pub params: [f32; 4], // x = fondu, y = nb relations, z = activité, w = pulsation
+    pub host: [f32; 4],   // rgb = langage du repo, w = seed stable dérivée de son id
 }
-const _: () = assert!(std::mem::size_of::<SysUniform>() == 80);
+const _: () = assert!(std::mem::size_of::<SysUniform>() == 96);
 
 // ---------------------------------------------------------------------------
 // Uniforms / instances côté GPU
@@ -86,9 +89,9 @@ pub struct GlobalsUniform {
     pub flags: u32,
     pub bloom_strength: f32,
     pub quality: f32,
-    pub filter_count: u32,   // nombre de langages filtrés (0 = tous)
-    pub min_stars_log: f32,  // seuil de popularité (log10(stars+1)*100)
-    pub _pad2: [f32; 3],     // aligne le struct sur 208 o (align 16 côté WGSL)
+    pub filter_count: u32,  // nombre de langages filtrés (0 = tous)
+    pub min_stars_log: f32, // seuil de popularité (log10(stars+1)*100)
+    pub _pad2: [f32; 3],    // aligne le struct sur 208 o (align 16 côté WGSL)
     // Vue galaxie isolée : xyz = centre monde de la galaxie visitée, w =
     // IDENTIFIANT DE COMMUNAUTÉ (0 = mode inactif). Le filtrage des étoiles
     // est par IDENTITÉ EXACTE (community du repo), pas par sphère.
@@ -113,8 +116,8 @@ const _: () = assert!(std::mem::size_of::<GlobalsUniform>() == 288);
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct TileUniform {
-    pub anchor: [f32; 4],  // xyz = ancre relative caméra, w = demi-taille nœud
-    pub params: [f32; 4],  // x = facteur LOD, y = inutilisé (mode via entry point)
+    pub anchor: [f32; 4], // xyz = ancre relative caméra, w = demi-taille nœud
+    pub params: [f32; 4], // x = facteur LOD, y = inutilisé (mode via entry point)
     pub _pad: [f32; 8],
 }
 
@@ -143,16 +146,18 @@ const _: () = assert!(std::mem::size_of::<AggInstGpu>() == 48);
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct GalaxyInstGpu {
-    pub center_size: [f32; 4],  // xyz centre monde, w rayon
-    pub color_shape: [f32; 4],  // rgb 0..1, w = id de forme (0..4)
-    pub eu_wind: [f32; 4],      // axe θ=0 du disque ; w = constante de wind (2.6)
-    pub ev_pitch: [f32; 4],     // second axe du plan ; w = pitch (0.07)
-    pub en_act: [f32; 4],       // NORMALE du disque ; w = activité réelle 0..1
-    pub meta: [f32; 4],         // x = community_id + 1, y = arms, z/w = réservé
+    pub center_size: [f32; 4], // xyz centre monde, w rayon
+    pub color_shape: [f32; 4], // rgb 0..1, w = id de forme (0..4)
+    pub eu_wind: [f32; 4],     // axe θ=0 du disque ; w = constante de wind (2.6)
+    pub ev_pitch: [f32; 4],    // second axe du plan ; w = pitch (0.07)
+    pub en_act: [f32; 4],      // NORMALE du disque ; w = activité réelle 0..1
+    pub meta: [f32; 4],        // x = community_id + 1, y = arms, z/w = réservé
 }
 
 /// Nombre maximal de galaxies pouvant être rendues comme impostors.
 pub const MAX_GALAXIES: usize = 4096;
+/// Un disque de brume + 256 billboards stellaires, toujours en un seul draw.
+const GALAXY_VERTICES_PER_INSTANCE: u32 = 6 * (1 + 256);
 
 /// Le stride WGSL du storage array<GalaxyInst> est 96 : assert compile-time.
 const _: () = assert!(std::mem::size_of::<GalaxyInstGpu>() == 96);
@@ -249,10 +254,15 @@ pub struct TileGpu {
 impl TileGpu {
     pub fn empty() -> Self {
         Self {
-            star_buf: None, star_count: 0,
-            agg_buf: None, agg_count: 0,
-            link_buf: None, link_count: 0,
-            star_bg: None, agg_bg: None, link_bg: None,
+            star_buf: None,
+            star_count: 0,
+            agg_buf: None,
+            agg_count: 0,
+            link_buf: None,
+            link_count: 0,
+            star_bg: None,
+            agg_bg: None,
+            link_bg: None,
         }
     }
 }
@@ -311,8 +321,6 @@ pub struct Renderer {
     blur_ldr_pipeline: RenderPipeline,
     composite_pipeline: RenderPipeline,
     // layouts
-    globals_bgl: BindGroupLayout,
-    bg_bgl: BindGroupLayout,
     tile_bgl: BindGroupLayout,
     post_bgl: BindGroupLayout,
     bloom_bgl: BindGroupLayout,
@@ -338,14 +346,13 @@ pub struct Renderer {
     sampler: Sampler,
     post_uniform_buf: Buffer,
     post_bg_scene: BindGroup, // sampler + scene + uniform (bright/blur)
-    composite_bg: BindGroup,   // groupe 1 : texture bloom pour composite
+    composite_bg: BindGroup,  // groupe 1 : texture bloom pour composite
     bloom_source_bgs: Vec<BindGroup>,
     bloom_ping_bgs: Vec<BindGroup>,
     pub submitted_draw_calls: usize,
     pub draw_stats: DrawStats,
     // système planétaire (sélection)
     planet_pipeline: RenderPipeline,
-    sys_bgl: BindGroupLayout,
     pub sys_buf: Buffer,
     pub planets_buf: Buffer,
     pub sys_bg: BindGroup,
@@ -398,7 +405,11 @@ fn record_post_pass(
         time: 0.0,
         _pad: [0.0; 3],
     };
-    queue.write_buffer(post_uniform_buf, (slot as u64) * 256, bytemuck::bytes_of(&u));
+    queue.write_buffer(
+        post_uniform_buf,
+        (slot as u64) * 256,
+        bytemuck::bytes_of(&u),
+    );
     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -406,7 +417,11 @@ fn record_post_pass(
             resolve_target: None,
             depth_slice: None,
             ops: Operations {
-                load: if load_existing { LoadOp::Load } else { LoadOp::Clear(Color::BLACK) },
+                load: if load_existing {
+                    LoadOp::Load
+                } else {
+                    LoadOp::Clear(Color::BLACK)
+                },
                 store: StoreOp::Store,
             },
         })],
@@ -420,16 +435,33 @@ fn record_post_pass(
     pass.draw(0..3, 0..1);
 }
 
-fn post_source_bg(device: &Device, layout: &BindGroupLayout, sampler: &Sampler, uniform: &Buffer, view: &TextureView) -> BindGroup {
+fn post_source_bg(
+    device: &Device,
+    layout: &BindGroupLayout,
+    sampler: &Sampler,
+    uniform: &Buffer,
+    view: &TextureView,
+) -> BindGroup {
     device.create_bind_group(&BindGroupDescriptor {
         label: Some("cached_post_source"),
         layout,
         entries: &[
-            BindGroupEntry { binding: 0, resource: BindingResource::Sampler(sampler) },
-            BindGroupEntry { binding: 1, resource: BindingResource::TextureView(view) },
-            BindGroupEntry { binding: 2, resource: BindingResource::Buffer(wgpu::BufferBinding {
-                buffer: uniform, offset: 0, size: std::num::NonZeroU64::new(256),
-            }) },
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Sampler(sampler),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(view),
+            },
+            BindGroupEntry {
+                binding: 2,
+                resource: BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: uniform,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(256),
+                }),
+            },
         ],
     })
 }
@@ -464,14 +496,14 @@ impl Renderer {
     }
 
     /// Met à jour le système planétaire (uniform hôte + instances).
-    /// `sys.params.y` contient le nombre de planètes dessinées.
+    /// L'instance 0 est toujours l'étoile hôte ; les planètes commencent à 1.
     pub fn write_system(&mut self, queue: &Queue, sys: &SysUniform, planets: &[PlanetInstGpu]) {
         let n = planets.len().min(MAX_PLANETS);
         queue.write_buffer(&self.sys_buf, 0, bytemuck::bytes_of(sys));
         if n > 0 {
             queue.write_buffer(&self.planets_buf, 0, bytemuck::cast_slice(&planets[..n]));
         }
-        self.system_count = n as u32;
+        self.system_count = if sys.center[3] > 0.0 { n as u32 + 1 } else { 0 };
     }
 
     pub fn new(device: &Device, config: RenderConfig) -> Self {
@@ -586,8 +618,14 @@ impl Renderer {
             label: Some("globals_bg"),
             layout: &globals_bgl,
             entries: &[
-                BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
-                BindGroupEntry { binding: 1, resource: filter_buf.as_entire_binding() },
+                BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: filter_buf.as_entire_binding(),
+                },
             ],
         });
         // Fond : globals + météores (storage read-only, fragment).
@@ -626,8 +664,14 @@ impl Renderer {
             label: Some("bg_bg"),
             layout: &bg_bgl,
             entries: &[
-                BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
-                BindGroupEntry { binding: 1, resource: meteor_buf.as_entire_binding() },
+                BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: meteor_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -667,8 +711,14 @@ impl Renderer {
             label: Some("galaxy_bg"),
             layout: &galaxy_bgl,
             entries: &[
-                BindGroupEntry { binding: 0, resource: globals_buf.as_entire_binding() },
-                BindGroupEntry { binding: 1, resource: galaxy_buf.as_entire_binding() },
+                BindGroupEntry {
+                    binding: 0,
+                    resource: globals_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: galaxy_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -714,8 +764,14 @@ impl Renderer {
             label: Some("sys_bg"),
             layout: &sys_bgl,
             entries: &[
-                BindGroupEntry { binding: 0, resource: sys_buf.as_entire_binding() },
-                BindGroupEntry { binding: 1, resource: planets_buf.as_entire_binding() },
+                BindGroupEntry {
+                    binding: 0,
+                    resource: sys_buf.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: planets_buf.as_entire_binding(),
+                },
             ],
         });
 
@@ -742,8 +798,14 @@ impl Renderer {
             label: Some("sys_link_bg"),
             layout: &tile_bgl,
             entries: &[
-                BindGroupEntry { binding: 0, resource: tile_res_sys },
-                BindGroupEntry { binding: 1, resource: sys_link_buf.as_entire_binding() },
+                BindGroupEntry {
+                    binding: 0,
+                    resource: tile_res_sys,
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: sys_link_buf.as_entire_binding(),
+                },
             ],
         });
         let post_uniform_buf = device.create_buffer(&BufferDescriptor {
@@ -777,7 +839,7 @@ impl Renderer {
 
         let scene_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("scene_pl"),
-            bind_group_layouts: &[Some(&globals_bgl), Some(&tile_bgl)],
+            bind_group_layouts: &[Some(&globals_bgl), Some(&tile_bgl), Some(&galaxy_bgl)],
             ..Default::default()
         });
         let post_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -831,7 +893,10 @@ impl Renderer {
                     buffers: &[],
                 },
                 fragment: frag,
-                primitive: PrimitiveState { topology, ..Default::default() },
+                primitive: PrimitiveState {
+                    topology,
+                    ..Default::default()
+                },
                 depth_stencil,
                 multisample: MultisampleState::default(),
                 multiview_mask: None,
@@ -876,7 +941,14 @@ impl Renderer {
             write_mask: ColorWrites::ALL,
         });
         let bg_pipeline = mk_pipe_depth(
-            "bg", &bg_pl, &bg_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &bg_target, depth_write_always,
+            "bg",
+            &bg_pl,
+            &bg_mod,
+            "vs",
+            Some("fs"),
+            PrimitiveTopology::TriangleList,
+            &bg_target,
+            depth_write_always,
         );
         let planet_target = Some(ColorTargetState {
             format: SCENE_FORMAT,
@@ -884,18 +956,69 @@ impl Renderer {
             write_mask: ColorWrites::ALL,
         });
         let planet_pipeline = mk_pipe_depth(
-            "planets", &planet_pl, &planets_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &planet_target, depth_opaque,
+            "planets",
+            &planet_pl,
+            &planets_mod,
+            "vs",
+            Some("fs"),
+            PrimitiveTopology::TriangleList,
+            &planet_target,
+            depth_opaque,
         );
-        let star_pipeline = mk_pipe_depth("stars", &scene_pl, &stars_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target, depth_read_only.clone());
+        let star_pipeline = mk_pipe_depth(
+            "stars",
+            &scene_pl,
+            &stars_mod,
+            "vs",
+            Some("fs"),
+            PrimitiveTopology::TriangleList,
+            &hdr_target,
+            depth_read_only.clone(),
+        );
         let post_target_ldr = Some(ColorTargetState {
             format: TextureFormat::Bgra8Unorm,
             blend: None,
             write_mask: ColorWrites::ALL,
         });
-        let blur_ldr_pipeline = mk_pipe("blur_ldr", &post1_pl, &post_mod, "vs_quad", Some("fs_blur"), PrimitiveTopology::TriangleList, &post_target_ldr);
-        let halo_pipeline = mk_pipe_depth("halo", &scene_pl, &stars_mod, "vs_halo", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target, depth_read_only.clone());
-        let agg_pipeline = mk_pipe_depth("agg", &scene_pl, &agg_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &hdr_target, depth_read_only.clone());
-        let link_pipeline = mk_pipe_depth("links", &scene_pl, &links_mod, "vs", Some("fs"), PrimitiveTopology::LineList, &hdr_target, depth_read_only.clone());
+        let blur_ldr_pipeline = mk_pipe(
+            "blur_ldr",
+            &post1_pl,
+            &post_mod,
+            "vs_quad",
+            Some("fs_blur"),
+            PrimitiveTopology::TriangleList,
+            &post_target_ldr,
+        );
+        let halo_pipeline = mk_pipe_depth(
+            "halo",
+            &scene_pl,
+            &stars_mod,
+            "vs_halo",
+            Some("fs"),
+            PrimitiveTopology::TriangleList,
+            &hdr_target,
+            depth_read_only.clone(),
+        );
+        let agg_pipeline = mk_pipe_depth(
+            "agg",
+            &scene_pl,
+            &agg_mod,
+            "vs",
+            Some("fs"),
+            PrimitiveTopology::TriangleList,
+            &hdr_target,
+            depth_read_only.clone(),
+        );
+        let link_pipeline = mk_pipe_depth(
+            "links",
+            &scene_pl,
+            &links_mod,
+            "vs",
+            Some("fs"),
+            PrimitiveTopology::LineList,
+            &hdr_target,
+            depth_read_only.clone(),
+        );
         let galaxy_pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
             label: Some("galaxy_pl"),
             bind_group_layouts: &[Some(&galaxy_bgl)],
@@ -919,7 +1042,16 @@ impl Renderer {
             }),
             write_mask: ColorWrites::ALL,
         });
-        let galaxy_pipeline = mk_pipe_depth("galaxy", &galaxy_pl, &galaxy_mod, "vs", Some("fs"), PrimitiveTopology::TriangleList, &galaxy_target, depth_read_only);
+        let galaxy_pipeline = mk_pipe_depth(
+            "galaxy",
+            &galaxy_pl,
+            &galaxy_mod,
+            "vs",
+            Some("fs"),
+            PrimitiveTopology::TriangleList,
+            &galaxy_target,
+            depth_read_only,
+        );
 
         let ldr_target = Some(ColorTargetState {
             format: config.surface_format,
@@ -931,21 +1063,67 @@ impl Renderer {
             blend: None,
             write_mask: ColorWrites::ALL,
         });
-        let bright_pipeline = mk_pipe("bright", &post1_pl, &post_mod, "vs_quad", Some("fs_bright"), PrimitiveTopology::TriangleList, &bright_target);
-        let blur_pipeline = mk_pipe("blur", &post1_pl, &post_mod, "vs_quad", Some("fs_blur"), PrimitiveTopology::TriangleList, &bright_target);
-        let upsample_pipeline = mk_pipe("upsample", &post1_pl, &post_mod, "vs_quad", Some("fs_upsample"), PrimitiveTopology::TriangleList, &hdr_target);
-        let composite_pipeline = mk_pipe("composite", &post_pl, &post_mod, "vs_quad", Some("fs_composite"), PrimitiveTopology::TriangleList, &ldr_target);
+        let bright_pipeline = mk_pipe(
+            "bright",
+            &post1_pl,
+            &post_mod,
+            "vs_quad",
+            Some("fs_bright"),
+            PrimitiveTopology::TriangleList,
+            &bright_target,
+        );
+        let blur_pipeline = mk_pipe(
+            "blur",
+            &post1_pl,
+            &post_mod,
+            "vs_quad",
+            Some("fs_blur"),
+            PrimitiveTopology::TriangleList,
+            &bright_target,
+        );
+        let upsample_pipeline = mk_pipe(
+            "upsample",
+            &post1_pl,
+            &post_mod,
+            "vs_quad",
+            Some("fs_upsample"),
+            PrimitiveTopology::TriangleList,
+            &hdr_target,
+        );
+        let composite_pipeline = mk_pipe(
+            "composite",
+            &post_pl,
+            &post_mod,
+            "vs_quad",
+            Some("fs_composite"),
+            PrimitiveTopology::TriangleList,
+            &ldr_target,
+        );
 
-        let (scene_tex, scene_view, depth_tex, depth_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view) =
-            Self::create_targets(device, config.width, config.height, config.render_scale);
+        let (
+            scene_tex,
+            scene_view,
+            depth_tex,
+            depth_view,
+            bloom_tex,
+            bloom_view,
+            bloom_ping,
+            bloom_ping_view,
+        ) = Self::create_targets(device, config.width, config.height, config.render_scale);
 
         // bind groups post (scene comme source par défaut ; recréés au besoin)
         let post_bg_scene = device.create_bind_group(&BindGroupDescriptor {
             label: Some("post_bg_scene"),
             layout: &post_bgl,
             entries: &[
-                BindGroupEntry { binding: 0, resource: BindingResource::Sampler(&sampler) },
-                BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&scene_view) },
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Sampler(&sampler),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&scene_view),
+                },
                 BindGroupEntry {
                     binding: 2,
                     resource: BindingResource::Buffer(wgpu::BufferBinding {
@@ -965,8 +1143,14 @@ impl Renderer {
             }],
         });
 
-        let bloom_source_bgs = bloom_view.iter().map(|v| post_source_bg(device, &post_bgl, &sampler, &post_uniform_buf, v)).collect();
-        let bloom_ping_bgs = bloom_ping_view.iter().map(|v| post_source_bg(device, &post_bgl, &sampler, &post_uniform_buf, v)).collect();
+        let bloom_source_bgs = bloom_view
+            .iter()
+            .map(|v| post_source_bg(device, &post_bgl, &sampler, &post_uniform_buf, v))
+            .collect();
+        let bloom_ping_bgs = bloom_ping_view
+            .iter()
+            .map(|v| post_source_bg(device, &post_bgl, &sampler, &post_uniform_buf, v))
+            .collect();
         Self {
             config,
             bg_pipeline,
@@ -979,8 +1163,6 @@ impl Renderer {
             upsample_pipeline,
             blur_ldr_pipeline,
             composite_pipeline,
-            globals_bgl,
-            bg_bgl,
             tile_bgl,
             post_bgl,
             bloom_bgl,
@@ -990,7 +1172,6 @@ impl Renderer {
             filter_buf,
             meteor_buf,
             planet_pipeline,
-            sys_bgl,
             sys_buf,
             planets_buf,
             sys_bg,
@@ -1029,17 +1210,25 @@ impl Renderer {
         height: u32,
         scale: f32,
     ) -> (
-        Texture, TextureView,
-        Texture, TextureView,
-        Vec<Texture>, Vec<TextureView>,
-        Vec<Texture>, Vec<TextureView>,
+        Texture,
+        TextureView,
+        Texture,
+        TextureView,
+        Vec<Texture>,
+        Vec<TextureView>,
+        Vec<Texture>,
+        Vec<TextureView>,
     ) {
         let w = ((width as f32) * scale).max(1.0) as u32;
         let h = ((height as f32) * scale).max(1.0) as u32;
         let mk = |w: u32, h: u32, label: &str| {
             let tex = device.create_texture(&TextureDescriptor {
                 label: Some(label),
-                size: Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+                size: Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: TextureDimension::D2,
@@ -1053,18 +1242,28 @@ impl Renderer {
         // usage COPY_SRC ajouté pour le readback de tests/benchmarks
         let scene_tex = device.create_texture(&TextureDescriptor {
             label: Some("scene"),
-            size: Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            size: Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: SCENE_FORMAT,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_SRC,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let scene_view = scene_tex.create_view(&Default::default());
         let depth_tex = device.create_texture(&TextureDescriptor {
             label: Some("scene_depth"),
-            size: Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            size: Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
@@ -1086,30 +1285,47 @@ impl Renderer {
             bloom_ping.push(t2);
             bloom_ping_view.push(v2);
         }
-        (scene_tex, scene_view, depth_tex, depth_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view)
+        (
+            scene_tex,
+            scene_view,
+            depth_tex,
+            depth_view,
+            bloom_tex,
+            bloom_view,
+            bloom_ping,
+            bloom_ping_view,
+        )
     }
 
     /// Recrée les cibles après redimensionnement / changement d'échelle.
     /// Clear à zéro de toutes les cibles HDR (scène + bloom) — les textures WebGPU
     /// ne sont pas garanties nulles à la création selon les implémentations.
     pub fn clear_targets(&self, device: &Device, queue: &Queue) {
-        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("clear_targets") });
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("clear_targets"),
+        });
         // La depth n'est attachée qu'à la cible pleine résolution (la scène) :
         // les cibles bloom sont de tailles réduites et WebGPU exige que toutes
         // les attachments d'une passe aient la même extent.
         let mut clear_with = |view: &TextureView, with_depth: bool| {
-            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+            let pass = enc.begin_render_pass(&RenderPassDescriptor {
                 label: Some("clear"),
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view,
                     resolve_target: None,
                     depth_slice: None,
-                    ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store },
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::TRANSPARENT),
+                        store: StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: if with_depth {
                     Some(RenderPassDepthStencilAttachment {
                         view: &self.depth_view,
-                        depth_ops: Some(Operations { load: LoadOp::Clear(1.0), store: StoreOp::Store }),
+                        depth_ops: Some(Operations {
+                            load: LoadOp::Clear(1.0),
+                            store: StoreOp::Store,
+                        }),
                         stencil_ops: None,
                     })
                 } else {
@@ -1147,8 +1363,16 @@ impl Renderer {
 
     pub fn resize(&mut self, device: &Device, config: RenderConfig) {
         self.config = config;
-        let (scene_tex, scene_view, depth_tex, depth_view, bloom_tex, bloom_view, bloom_ping, bloom_ping_view) =
-            Self::create_targets(device, config.width, config.height, config.render_scale);
+        let (
+            scene_tex,
+            scene_view,
+            depth_tex,
+            depth_view,
+            bloom_tex,
+            bloom_view,
+            bloom_ping,
+            bloom_ping_view,
+        ) = Self::create_targets(device, config.width, config.height, config.render_scale);
         self.scene_tex = scene_tex;
         self.scene_view = scene_view;
         self.depth_tex = depth_tex;
@@ -1157,15 +1381,45 @@ impl Renderer {
         self.bloom_view = bloom_view;
         self.bloom_ping = bloom_ping;
         self.bloom_ping_view = bloom_ping_view;
-        self.bloom_source_bgs = self.bloom_view.iter().map(|v| post_source_bg(device, &self.post_bgl, &self.sampler, &self.post_uniform_buf, v)).collect();
-        self.bloom_ping_bgs = self.bloom_ping_view.iter().map(|v| post_source_bg(device, &self.post_bgl, &self.sampler, &self.post_uniform_buf, v)).collect();
+        self.bloom_source_bgs = self
+            .bloom_view
+            .iter()
+            .map(|v| {
+                post_source_bg(
+                    device,
+                    &self.post_bgl,
+                    &self.sampler,
+                    &self.post_uniform_buf,
+                    v,
+                )
+            })
+            .collect();
+        self.bloom_ping_bgs = self
+            .bloom_ping_view
+            .iter()
+            .map(|v| {
+                post_source_bg(
+                    device,
+                    &self.post_bgl,
+                    &self.sampler,
+                    &self.post_uniform_buf,
+                    v,
+                )
+            })
+            .collect();
         // recrée les bind groups qui référencent les vues
         self.post_bg_scene = device.create_bind_group(&BindGroupDescriptor {
             label: Some("post_bg_scene"),
             layout: &self.post_bgl,
             entries: &[
-                BindGroupEntry { binding: 0, resource: BindingResource::Sampler(&self.sampler) },
-                BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&self.scene_view) },
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::Sampler(&self.sampler),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&self.scene_view),
+                },
                 BindGroupEntry {
                     binding: 2,
                     resource: BindingResource::Buffer(wgpu::BufferBinding {
@@ -1247,14 +1501,20 @@ impl Renderer {
                 label: Some("tile_bg"),
                 layout: &self.tile_bgl,
                 entries: &[
-                    BindGroupEntry { binding: 0, resource: tile_res.clone() },
-                    BindGroupEntry { binding: 1, resource: storage.as_entire_binding() },
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: tile_res.clone(),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: storage.as_entire_binding(),
+                    },
                 ],
             })
         };
-        t.star_bg = t.star_buf.as_ref().map(|b| mk_bg(b));
-        t.agg_bg = t.agg_buf.as_ref().map(|b| mk_bg(b));
-        t.link_bg = t.link_buf.as_ref().map(|b| mk_bg(b));
+        t.star_bg = t.star_buf.as_ref().map(mk_bg);
+        t.agg_bg = t.agg_buf.as_ref().map(mk_bg);
+        t.link_bg = t.link_buf.as_ref().map(mk_bg);
         let _ = queue;
     }
 
@@ -1291,12 +1551,20 @@ impl Renderer {
         g: &GlobalsUniform,
         draws: &DrawList,
     ) {
-        debug_assert_eq!(g.resolution, [self.scene_tex.width() as f32, self.scene_tex.height() as f32]);
+        debug_assert_eq!(
+            g.resolution,
+            [
+                self.scene_tex.width() as f32,
+                self.scene_tex.height() as f32
+            ]
+        );
         self.write_globals(queue, g);
         self.draw_stats = draws.stats();
         self.submitted_draw_calls = 0;
 
-        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("frame") });
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("frame"),
+        });
         let stage = self.config.debug_stage;
 
         // debug stage 1 : fond seul — désormais traité par le pipeline
@@ -1314,9 +1582,19 @@ impl Renderer {
                     depth_slice: None,
                     ops: Operations {
                         load: LoadOp::Clear(if stage == 3 {
-                            Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+                            Color {
+                                r: 1.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 1.0,
+                            }
                         } else {
-                            Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+                            Color {
+                                r: 0.0,
+                                g: 0.0,
+                                b: 0.0,
+                                a: 1.0,
+                            }
                         }),
                         store: StoreOp::Store,
                     },
@@ -1346,13 +1624,14 @@ impl Renderer {
                 pass.set_pipeline(&self.galaxy_pipeline);
                 pass.set_bind_group(0, &self.galaxy_bg, &[]);
                 self.submitted_draw_calls += 1;
-                pass.draw(0..6, 0..self.galaxy_count);
+                pass.draw(0..GALAXY_VERTICES_PER_INSTANCE, 0..self.galaxy_count);
             }
             // agrégats (loin)
             let mask = if stage >= 4 { stage - 4 } else { 0xF };
             if stage != 1 && stage != 3 && !draws.agg_draws.is_empty() && (mask & 2) != 0 {
                 pass.set_pipeline(&self.agg_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(2, &self.galaxy_bg, &[]);
                 for d in &draws.agg_draws {
                     if let Some(bg) = &self.tiles[d.slot as usize].agg_bg {
                         pass.set_bind_group(1, bg, &[d.slot * TILE_UNIFORM_ALIGN as u32]);
@@ -1365,6 +1644,7 @@ impl Renderer {
             if stage != 1 && stage != 3 && !draws.link_draws.is_empty() && (mask & 4) != 0 {
                 pass.set_pipeline(&self.link_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(2, &self.galaxy_bg, &[]);
                 for d in &draws.link_draws {
                     if let Some(bg) = &self.tiles[d.slot as usize].link_bg {
                         pass.set_bind_group(1, bg, &[d.slot * TILE_UNIFORM_ALIGN as u32]);
@@ -1377,7 +1657,12 @@ impl Renderer {
             if stage != 1 && stage != 3 && self.sys_rings_count > 0 {
                 pass.set_pipeline(&self.link_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
-                pass.set_bind_group(1, &self.sys_link_bg, &[SYSTEM_SLOT as u32 * TILE_UNIFORM_ALIGN as u32]);
+                pass.set_bind_group(
+                    1,
+                    &self.sys_link_bg,
+                    &[SYSTEM_SLOT as u32 * TILE_UNIFORM_ALIGN as u32],
+                );
+                pass.set_bind_group(2, &self.galaxy_bg, &[]);
                 self.submitted_draw_calls += 1;
                 pass.draw(0..self.sys_rings_count, 0..1);
             }
@@ -1388,6 +1673,7 @@ impl Renderer {
             if stage != 1 && stage != 3 && !draws.star_draws.is_empty() && (mask & 1) != 0 {
                 pass.set_pipeline(&self.star_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(2, &self.galaxy_bg, &[]);
                 for d in &draws.star_draws {
                     if let Some(bg) = &self.tiles[d.slot as usize].star_bg {
                         pass.set_bind_group(1, bg, &[d.slot * TILE_UNIFORM_ALIGN as u32]);
@@ -1401,6 +1687,7 @@ impl Renderer {
             if stage != 1 && stage != 3 && !draws.halo_draws.is_empty() && (mask & 8) != 0 {
                 pass.set_pipeline(&self.halo_pipeline);
                 pass.set_bind_group(0, &self.globals_bg, &[]);
+                pass.set_bind_group(2, &self.galaxy_bg, &[]);
                 for d in &draws.halo_draws {
                     if let Some(bg) = &self.tiles[d.slot as usize].star_bg {
                         pass.set_bind_group(1, bg, &[d.slot * TILE_UNIFORM_ALIGN as u32]);
@@ -1425,7 +1712,8 @@ impl Renderer {
         // ---- 2. bloom ----
         if self.config.bloom && stage < 2 {
             self.bloom_passes(queue, &mut encoder);
-            self.submitted_draw_calls += 1 + 2 * BLOOM_LEVELS as usize + 2 * (BLOOM_LEVELS as usize - 1);
+            self.submitted_draw_calls +=
+                1 + 2 * BLOOM_LEVELS as usize + 2 * (BLOOM_LEVELS as usize - 1);
         }
 
         // debug stage 8 : blit de bloom[0] ; stage 9 : blit de la scène (après bloom)
@@ -1456,19 +1744,26 @@ impl Renderer {
                 label: Some("blit_bloom"),
                 layout: &self.post_bgl,
                 entries: &[
-                    BindGroupEntry { binding: 0, resource: BindingResource::Sampler(&self.sampler) },
                     BindGroupEntry {
-                        binding: 1,
-                        resource: BindingResource::TextureView(if stage == 8 { &self.bloom_view[0] } else { &self.scene_view }),
+                        binding: 0,
+                        resource: BindingResource::Sampler(&self.sampler),
                     },
                     BindGroupEntry {
-                    binding: 2,
-                    resource: BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.post_uniform_buf,
-                        offset: 0,
-                        size: std::num::NonZeroU64::new(256),
-                    }),
-                },
+                        binding: 1,
+                        resource: BindingResource::TextureView(if stage == 8 {
+                            &self.bloom_view[0]
+                        } else {
+                            &self.scene_view
+                        }),
+                    },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.post_uniform_buf,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(256),
+                        }),
+                    },
                 ],
             });
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -1477,7 +1772,10 @@ impl Renderer {
                     view: target,
                     resolve_target: None,
                     depth_slice: None,
-                    ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1507,9 +1805,16 @@ impl Renderer {
                 _pad: [f32; 3],
             }
             let u = PostU {
-                texel: [1.0 / self.config.width as f32, 1.0 / self.config.height as f32],
+                texel: [
+                    1.0 / self.config.width as f32,
+                    1.0 / self.config.height as f32,
+                ],
                 params: [0.0; 2],
-                strength: if self.config.bloom && stage < 2 { self.config.bloom_strength } else { 0.0 },
+                strength: if self.config.bloom && stage < 2 {
+                    self.config.bloom_strength
+                } else {
+                    0.0
+                },
                 exposure: self.config.exposure,
                 resolution: [self.config.width as f32, self.config.height as f32],
                 time: g.time,
@@ -1522,7 +1827,10 @@ impl Renderer {
                     view: target,
                     resolve_target: None,
                     depth_slice: None,
-                    ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+                    ops: Operations {
+                        load: LoadOp::Clear(Color::BLACK),
+                        store: StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1543,9 +1851,20 @@ impl Renderer {
         let (w0, h0) = self.scene_size();
         let mut slot: u32 = 0;
         // bright : scène -> bloom[0]
-        record_post_pass(queue, encoder, &self.post_uniform_buf,
-            &self.post_bg_scene, &self.bloom_view[0], &self.bright_pipeline, slot,
-            [1.0 / w0 as f32, 1.0 / h0 as f32], [0.75, 0.0], [w0 as f32, h0 as f32], "bright", false);
+        record_post_pass(
+            queue,
+            encoder,
+            &self.post_uniform_buf,
+            &self.post_bg_scene,
+            &self.bloom_view[0],
+            &self.bright_pipeline,
+            slot,
+            [1.0 / w0 as f32, 1.0 / h0 as f32],
+            [0.75, 0.0],
+            [w0 as f32, h0 as f32],
+            "bright",
+            false,
+        );
         slot += 1;
         for i in 0..BLOOM_LEVELS as usize {
             let div = 1u32 << (i + 1);
@@ -1553,20 +1872,53 @@ impl Renderer {
             let h = (h0 / div).max(1);
             let texel = [1.0 / w as f32, 1.0 / h as f32];
             // flou H : bloom[i] -> ping[i]
-            record_post_pass(queue, encoder, &self.post_uniform_buf,
-                &self.bloom_source_bgs[i], &self.bloom_ping_view[i], &self.blur_pipeline, slot,
-                texel, [0.0, 1.0], [w as f32, h as f32], "blurH", false);
+            record_post_pass(
+                queue,
+                encoder,
+                &self.post_uniform_buf,
+                &self.bloom_source_bgs[i],
+                &self.bloom_ping_view[i],
+                &self.blur_pipeline,
+                slot,
+                texel,
+                [0.0, 1.0],
+                [w as f32, h as f32],
+                "blurH",
+                false,
+            );
             slot += 1;
             // flou V : ping[i] -> bloom[i]
-            record_post_pass(queue, encoder, &self.post_uniform_buf,
-                &self.bloom_ping_bgs[i], &self.bloom_view[i], &self.blur_pipeline, slot,
-                texel, [0.0, 0.0], [w as f32, h as f32], "blurV", false);
+            record_post_pass(
+                queue,
+                encoder,
+                &self.post_uniform_buf,
+                &self.bloom_ping_bgs[i],
+                &self.bloom_view[i],
+                &self.blur_pipeline,
+                slot,
+                texel,
+                [0.0, 0.0],
+                [w as f32, h as f32],
+                "blurV",
+                false,
+            );
             slot += 1;
             // downsample vers le niveau suivant
             if i + 1 < BLOOM_LEVELS as usize {
-                record_post_pass(queue, encoder, &self.post_uniform_buf,
-                    &self.bloom_source_bgs[i], &self.bloom_view[i + 1], &self.bright_pipeline, slot,
-                    texel, [0.0, 0.0], [w as f32, h as f32], "downsample", false);
+                record_post_pass(
+                    queue,
+                    encoder,
+                    &self.post_uniform_buf,
+                    &self.bloom_source_bgs[i],
+                    &self.bloom_view[i + 1],
+                    &self.bright_pipeline,
+                    slot,
+                    texel,
+                    [0.0, 0.0],
+                    [w as f32, h as f32],
+                    "downsample",
+                    false,
+                );
                 slot += 1;
             }
         }
@@ -1578,9 +1930,20 @@ impl Renderer {
             let sh = (h0 / src_div).max(1);
             let dw = (w0 / dst_div).max(1);
             let dh = (h0 / dst_div).max(1);
-            record_post_pass(queue, encoder, &self.post_uniform_buf,
-                &self.bloom_source_bgs[i], &self.bloom_view[i - 1], &self.upsample_pipeline, slot,
-                [1.0 / sw as f32, 1.0 / sh as f32], [0.55, 0.0], [dw as f32, dh as f32], "upsample", true);
+            record_post_pass(
+                queue,
+                encoder,
+                &self.post_uniform_buf,
+                &self.bloom_source_bgs[i],
+                &self.bloom_view[i - 1],
+                &self.upsample_pipeline,
+                slot,
+                [1.0 / sw as f32, 1.0 / sh as f32],
+                [0.55, 0.0],
+                [dw as f32, dh as f32],
+                "upsample",
+                true,
+            );
             slot += 1;
         }
     }
@@ -1588,14 +1951,14 @@ impl Renderer {
     /// Copie la scène HDR dans un buffer lisible (tests/benchmarks natifs).
     pub fn readback_scene(
         &self,
-        device: &Device,
-        queue: &Queue,
+        _device: &Device,
+        _queue: &Queue,
         encoder: &mut CommandEncoder,
         buf: &Buffer,
         width: u32,
         height: u32,
     ) {
-        let bytes_per_row = (width * 8 + 255) / 256 * 256; // rgba16float = 8 o/px, aligné 256
+        let bytes_per_row = (width * 8).div_ceil(256) * 256; // rgba16float = 8 o/px, aligné 256
         encoder.copy_texture_to_buffer(
             TexelCopyTextureInfo {
                 texture: &self.scene_tex,
@@ -1611,7 +1974,11 @@ impl Renderer {
                     rows_per_image: Some(height),
                 },
             },
-            Extent3d { width, height, depth_or_array_layers: 1 },
+            Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
     }
 }

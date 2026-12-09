@@ -17,7 +17,15 @@ pub fn load(name: &str) -> String {
     src.replace("// COMMON_HASH", COMMON)
 }
 
-pub const ALL_SHADERS: &[&str] = &["bg", "stars", "aggregate", "links", "post", "planets", "galaxy"];
+pub const ALL_SHADERS: &[&str] = &[
+    "bg",
+    "stars",
+    "aggregate",
+    "links",
+    "post",
+    "planets",
+    "galaxy",
+];
 
 #[cfg(test)]
 mod tests {
@@ -29,8 +37,10 @@ mod tests {
             let src = load(name);
             let module = naga::front::wgsl::parse_str(&src)
                 .unwrap_or_else(|e| panic!("shader {name} invalide:\n{e}"));
-            let mut validator =
-                naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all());
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
             validator
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("validation {name} échouée:\n{e:?}"));

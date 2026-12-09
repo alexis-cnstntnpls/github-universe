@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { gu } from './gu';
 import { api } from './api';
-import type { GlobalStats, GpuInfo, LabelHit, NavEntry, PickHit, Stats, UniverseMeta } from './types';
+import type { GalaxyInfo, GlobalStats, GpuInfo, LabelHit, NavEntry, PickHit, Stats, UniverseMeta } from './types';
 import Home from './ui/Home';
 import Hud from './ui/Hud';
 import RepoPanel from './ui/RepoPanel';
 import GalaxyPanel from './ui/GalaxyPanel';
 import Labels from './ui/Labels';
+import { apiUrl } from './config';
 
 type Phase = 'checking' | 'no-webgpu' | 'home' | 'explore';
 
@@ -16,6 +17,7 @@ export default function App() {
   const [loadMsg, setLoadMsg] = useState('Initialisation du moteur Rust/WebGPU…');
   const [stats, setStats] = useState<GlobalStats | null>(null);
   const [meta, setMeta] = useState<UniverseMeta | null>(null);
+  const [galaxyCatalog, setGalaxyCatalog] = useState<GalaxyInfo[]>([]);
   const [engineStats, setEngineStats] = useState<Stats | null>(null);
   const [labels, setLabels] = useState<LabelHit[]>([]);
   const [picked, setPicked] = useState<PickHit | null>(null);
@@ -73,23 +75,78 @@ export default function App() {
   /** id de communauté → nom lisible de la galaxie (fil d'Ariane / labels). */
   const galaxyNamesRef = useRef<Map<number, string>>(new Map());
 
-  // ---- mode autotest headless (E2E) ----
+  // ---- rendu synthétique : capture E2E ou démo interactive locale ----
   useEffect(() => {
-    if (!location.search.includes('shot=1')) return;
+    const shot = location.search.includes('shot=1');
+    const demo = location.search.includes('demo=1');
+    if (!shot && !demo) return;
+    let labelSyncTimer: number | undefined;
     void (async () => {
       try {
+        // La démo utilise le vrai canvas React afin de bénéficier des mêmes
+        // contrôles souris/clavier et du même ResizeObserver que l'application.
+        if (demo) {
+          setPhase('explore');
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        }
         const mod = await gu.init();
         (window as any).guCallbacks = {
-          onRegionRequest: () => {}, onStats: () => {}, onPick: () => {}, onLabels: () => {},
-          onError: (m: string) => console.error('engine error', m),
-          onDeviceLost: (m: string) => console.error('device lost', m), onReady: () => {},
+          onRegionRequest: () => {},
+          onStats: (s: Stats) => setEngineStats(s),
+          onPick: (h: PickHit | null) => setPicked(h),
+          onLabels: (l: LabelHit[]) => setLabels(l),
+          onError: (m: string) => setError(m),
+          onDeviceLost: (m: string) => setDeviceLost(m),
+          onReady: (info: { device: string }) => setGpuInfo({ supported: true, device: info.device }),
         };
-        const app = await mod.UniverseApp.createApp('scene', JSON.stringify({ bloom: true }));
-        app.loadSynthetic(30000, 7n);
+        const app = await mod.UniverseApp.createApp(
+          'scene',
+          JSON.stringify(demo ? { bloom: true, quality: 1, auto_quality: false } : { bloom: true }),
+        );
+        gu.app = app;
+        // 6k étoiles suffisent à présenter les douze galaxies sans saturer
+        // les amas à 1080p ni masquer le trou noir sous des milliers de sprites.
+        app.loadSynthetic(demo ? 6000 : 30000, 7n);
+        if (demo) {
+          setMeta(app.meta?.() ?? null);
+          setGalaxyCatalog((app.galaxies?.() as GalaxyInfo[] | undefined) ?? []);
+        }
         app.start();
-        document.title = 'SHOT READY';
-      } catch (e) { document.title = `SHOT ERROR ${e}`; }
+        // Le callback WASM peut arriver avant le montage de l'overlay React.
+        // Le snapshot pull est peu fréquent et garantit que les douze titres
+        // restent présents même après resize/recréation du canvas.
+        if (demo) {
+          const syncLabels = () => {
+            const current = app.labels?.() as LabelHit[] | undefined;
+            if (Array.isArray(current)) setLabels(current);
+          };
+          syncLabels();
+          labelSyncTimer = window.setInterval(syncLabels, 250);
+        }
+        document.title = demo ? 'GitHub Universe · Démo' : 'SHOT READY';
+        if (demo) {
+          window.setTimeout(() => {
+            const perf = app.stats?.();
+            if (perf?.fps) document.title = `GitHub Universe · ${Math.round(perf.fps)} FPS`;
+            void fetch('/__autotest', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                demoPerf: perf,
+                labelCount: (app.labels?.() as LabelHit[] | undefined)?.length ?? 0,
+                gpuErrors: app.takeGpuErrors?.() ?? [],
+              }),
+            }).catch(() => {});
+          }, 5000);
+        }
+      } catch (e) {
+        setError(String(e));
+        document.title = `${demo ? 'DEMO' : 'SHOT'} ERROR ${e}`;
+      }
     })();
+    return () => {
+      if (labelSyncTimer != null) window.clearInterval(labelSyncTimer);
+    };
   }, []);
 
   useEffect(() => {
@@ -228,7 +285,7 @@ export default function App() {
             if (inflight.has(key)) return;
             inflight.add(key);
             regionRequests++;
-            void fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(code.toString())}`)
+            void fetch(apiUrl(`/api/region?depth=${depth}&code=${encodeURIComponent(code.toString())}`))
               .then(async (r) => {
                 if (r.ok) {
                   const buf = await r.arrayBuffer();
@@ -264,7 +321,7 @@ export default function App() {
         const app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: 640, height: 360, bloom: true, debug_offscreen: true }));
         gu.app = app;
         log('meta');
-        const [metaR, galR] = await Promise.all([fetch('/api/meta'), fetch('/api/galaxies')]);
+        const [metaR, galR] = await Promise.all([fetch(apiUrl('/api/meta')), fetch(apiUrl('/api/galaxies'))]);
         const meta = await metaR.json();
         const galaxies = await galR.json();
         app.ingestMeta(JSON.stringify({ meta, galaxies }));
@@ -349,7 +406,7 @@ export default function App() {
             const key = `${depth}:${code.toString()}`;
             if (inflight.has(key)) return;
             inflight.add(key);
-            void fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(code.toString())}`)
+            void fetch(apiUrl(`/api/region?depth=${depth}&code=${encodeURIComponent(code.toString())}`))
               .then(async (r) => { if (r.ok) { const buf = await r.arrayBuffer(); if (buf.byteLength > 64 && app) app.ingestRegion(new Uint8Array(buf)); } })
               .catch(() => {})
               .finally(() => inflight.delete(key));
@@ -361,7 +418,7 @@ export default function App() {
         };
         app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: W, height: H, bloom: !location.search.includes('nobloom=1'), debug_offscreen: true }));
         gu.app = app;
-        const [metaR, galR] = await Promise.all([fetch('/api/meta'), fetch('/api/galaxies')]);
+        const [metaR, galR] = await Promise.all([fetch(apiUrl('/api/meta')), fetch(apiUrl('/api/galaxies'))]);
         const meta = await metaR.json();
         const galaxies = await galR.json();
         app.ingestMeta(JSON.stringify({ meta, galaxies }));
@@ -431,7 +488,7 @@ export default function App() {
             const key = `${depth}:${code.toString()}`;
             if (inflight.has(key)) return;
             inflight.add(key);
-            void fetch(`/api/region?depth=${depth}&code=${encodeURIComponent(code.toString())}`)
+            void fetch(apiUrl(`/api/region?depth=${depth}&code=${encodeURIComponent(code.toString())}`))
               .then(async (r) => {
                 if (r.ok) {
                   const buf = await r.arrayBuffer();
@@ -458,7 +515,7 @@ export default function App() {
         };
         app = await mod.UniverseApp.createApp('scene', JSON.stringify({ width: W, height: H, bloom: !location.search.includes('nobloom=1'), debug_offscreen: true }));
         gu.app = app;
-        const [metaR, galR] = await Promise.all([fetch('/api/meta'), fetch('/api/galaxies')]);
+        const [metaR, galR] = await Promise.all([fetch(apiUrl('/api/meta')), fetch(apiUrl('/api/galaxies'))]);
         const meta = await metaR.json();
         const galaxies = await galR.json();
         app.ingestMeta(JSON.stringify({ meta, galaxies }));
@@ -564,7 +621,7 @@ export default function App() {
         app.setDebugStage(0);
         }
         // 5. très proche d'une étoile connue (react)
-        const sr = await fetch('/api/search?q=react&limit=1').then((r) => r.json());
+        const sr = await fetch(apiUrl('/api/search?q=react&limit=1')).then((r) => r.json());
         const hit = sr.hits?.[0];
         if (hit && !fast) {
           app.flyToPos(hit.pos[0], hit.pos[1], hit.pos[2], 4000);
@@ -621,7 +678,7 @@ export default function App() {
 
   // ---- vérification WebGPU au démarrage ----
   useEffect(() => {
-    if (location.search.includes('autotest=1') || location.search.includes('e2e=real') || location.search.includes('e2e=shots') || location.search.includes('e2e=diag')) return;
+    if (location.search.includes('autotest=1') || location.search.includes('e2e=real') || location.search.includes('e2e=shots') || location.search.includes('e2e=diag') || location.search.includes('shot=1') || location.search.includes('demo=1')) return;
     void (async () => {
       try {
         const info = await gu.checkWebGPU();
@@ -671,16 +728,30 @@ export default function App() {
       setLoadMsg('Chargement de l’univers…');
       // Métadonnées + galaxies réelles : pack {meta, galaxies} pour le moteur.
       const [m, g] = await Promise.all([api.meta(), api.galaxies()]);
-      if (m) {
-        setMeta(m);
-        gu.ingestMetaSafe({ meta: m, galaxies: g ?? [] });
+      setGalaxyCatalog(g ?? []);
+      if (!m) {
+        // Jamais d'univers vide silencieux : sans API il n'y a aucune donnée fiable.
+        setError("API de données injoignable (/api/meta). Vérifie que gu-api-server tourne, puis recharge la page.");
+        return;
       }
+      setMeta(m);
+      gu.ingestMetaSafe({ meta: m, galaxies: g ?? [] });
       galaxyNamesRef.current = new Map((g ?? []).map((x: any) => [Number(x.id), String(x.label)]));
       gu.start();
     } catch (e) {
       setError(String(e));
     }
   }, []);
+
+  // ---- fraîcheur : la base est synchronisée en continu (gu-ingest sync) ;
+  // l'indicateur suit sans recharger la scène (positions inchangées).
+  useEffect(() => {
+    if (phase !== 'explore' || location.search.includes('demo=1') || location.search.includes('shot=1')) return;
+    const timer = window.setInterval(() => {
+      void api.meta().then((m) => { if (m) setMeta(m); });
+    }, 5 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [phase]);
 
   // ---- autoenter (E2E UI complète : home -> explore -> RAF -> données réelles) ----
   useEffect(() => {
@@ -801,7 +872,7 @@ export default function App() {
             canvas.dispatchEvent(new MouseEvent('mouseup', { clientX: sx2, clientY: sy2, button: 0, bubbles: true }));
             await sleep(900);
             const navR = gu.navigation();
-            const detail = await fetch(`/api/repo/${star.id}`)
+            const detail = await fetch(apiUrl(`/api/repo/${star.id}`))
               .then((r) => r.json())
               .catch(() => null);
             const expected = detail?.community != null ? Number(detail.community) : null;
@@ -1085,10 +1156,13 @@ export default function App() {
     const onVis = () => {
       if (document.visibilityState === 'visible') {
         // reprise d'onglet : neutralise les mesures de qualité (frames
-        // aberrantes absorbées par la pause)
+        // aberrantes absorbées par la pause) puis recrée la boucle RAF.
         gu.onVisibilityResume();
+        gu.start();
       } else {
-        // masquage : l'onglet peut perdre les keyup → tout relâcher
+        // Un onglet masqué ne doit conserver AUCUNE boucle WebGPU : plusieurs
+        // démos ouvertes se partageaient le GPU et divisaient les FPS.
+        gu.stop();
         releaseAllKeys();
       }
     };
@@ -1109,6 +1183,7 @@ export default function App() {
     window.addEventListener('keyup', onKey);
     window.addEventListener('blur', onBlur);
     document.addEventListener('visibilitychange', onVis);
+    if (document.visibilityState !== 'visible') gu.stop();
     (onMove as any)._lastHover = 0;
     const ro = new ResizeObserver(() => {
       const r = canvas.getBoundingClientRect();
@@ -1180,20 +1255,7 @@ export default function App() {
             setSelectedRepo(null);
             setSelectedGalaxy(Number(l.id));
             pushNav({ kind: 'galaxy', id: Number(l.id), label: l.name });
-          } else if (engineStats?.focus_id == null && l.community != null) {
-            // VUE GLOBALE : un label de REPO ouvre SA GALAXIE — même règle que
-            // le picking canvas (le repo redevient cliquable une fois sa
-            // galaxie ouverte). Recherche/relations restent des chemins
-            // explicites vers un repo.
-            gu.flyToGalaxyById(Number(l.community));
-            setSelectedRepo(null);
-            setSelectedGalaxy(Number(l.community));
-            pushNav({
-              kind: 'galaxy',
-              id: Number(l.community),
-              label: galaxyNamesRef.current.get(Number(l.community)) ?? `Galaxie #${l.community}`,
-            });
-          } else {
+          } else if (engineStats?.focus_id != null) {
             void gu.navigateRepo(l.id);
           }
         }}
@@ -1234,6 +1296,7 @@ export default function App() {
       {selectedGalaxy !== null && (
         <GalaxyPanel
           galaxyId={selectedGalaxy}
+          fallback={galaxyCatalog.find((g) => Number(g.id) === selectedGalaxy)}
           onOpenRepo={(id) => {
             void gu.navigateRepo(id);
           }}

@@ -11,7 +11,7 @@
 - [x] Caméra Atlas : recentrage **continu** (chaque frame, convergence ~1.5 s) sur le trou noir dès que la vue dépasse 1.3e6 (dézoomée) ; jamais pendant les vols cinématiques ni en vue galaxie — régression couverte par le test `atlas_recentre_sur_le_trou_noir_apres_dezoom`
 - [x] Galaxies/amas agrégés (billboards pondérés) — `aggregate.wgsl`
 - [x] Liens de relations — `links.wgsl`
-- [x] Bloom 4 niveaux + composite ACES/gamma/vignette/dither — `post.wgsl`
+- [x] Bloom 2 niveaux optimisé + composite ACES/gamma/vignette/dither — `post.wgsl`
 - [x] Frustum culling, LOD hiérarchique, streaming de tuiles (768 slots GPU), fondu de slots
 - [x] Picking par rayon sur l'octree (CPU, exact)
 - [x] Caméra Atlas (orbitale) + Vol libre 6-DOF (WASD/ZQSD, boost, molette), transitions animées fluides entre modes

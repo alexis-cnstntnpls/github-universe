@@ -56,7 +56,9 @@ impl HourlyEvents {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
     Star,
-    Push { commits: i64 },
+    Push {
+        commits: i64,
+    },
     Fork,
     PrOpened,
     IssueOpened,
@@ -100,7 +102,12 @@ pub fn parse_event_line(line: &str) -> Option<(u64, String, EventKind)> {
             let size = payload
                 .and_then(|p| p.get("size"))
                 .and_then(Value::as_i64)
-                .or_else(|| payload.and_then(|p| p.get("commits")).and_then(Value::as_array).map(|a| a.len() as i64))
+                .or_else(|| {
+                    payload
+                        .and_then(|p| p.get("commits"))
+                        .and_then(Value::as_array)
+                        .map(|a| a.len() as i64)
+                })
                 .unwrap_or(1)
                 .max(0);
             EventKind::Push { commits: size }
@@ -150,7 +157,9 @@ fn bump(map: &mut HashMap<u64, RepoHourly>, id: u64, name: String, kind: EventKi
 pub fn aggregate_events<'a, I: IntoIterator<Item = &'a str>>(lines: I) -> HashMap<u64, RepoHourly> {
     let mut out: HashMap<u64, RepoHourly> = HashMap::new();
     for line in lines {
-        let Some((id, name, kind)) = parse_event_line(line) else { continue };
+        let Some((id, name, kind)) = parse_event_line(line) else {
+            continue;
+        };
         bump(&mut out, id, name, kind);
     }
     out
@@ -165,9 +174,9 @@ pub fn aggregate_hour(content: &str) -> HashMap<u64, RepoHourly> {
 /// Agrège un fichier horaire LU EN STREAMING : le contenu décompressé n'est
 /// jamais matérialisé intégralement, seules les agrégats vivent en mémoire.
 pub fn aggregate_reader(reader: impl BufRead) -> HashMap<u64, RepoHourly> {
-    let mut lines = reader.lines();
+    let lines = reader.lines();
     let mut out: HashMap<u64, RepoHourly> = HashMap::new();
-    while let Some(line) = lines.next() {
+    for line in lines {
         match line {
             Ok(line) => {
                 if let Some((id, name, kind)) = parse_event_line(&line) {
@@ -184,6 +193,12 @@ pub fn aggregate_reader(reader: impl BufRead) -> HashMap<u64, RepoHourly> {
     out
 }
 
+/// URL d'une heure GH Archive. L'heure n'est PAS zéro-paddée (`…-30-0.json.gz`) :
+/// `-00` … `-09` renvoient 404 et faisaient perdre 10 heures sur 24.
+pub fn hour_url(year: i32, month: u32, day: u32, hour: u32) -> String {
+    format!("https://data.gharchive.org/{year:04}-{month:02}-{day:02}-{hour}.json.gz")
+}
+
 /// Télécharge et agrège une heure donnée, en streaming.
 /// `HourFetch::Unavailable` signale un 404 (heure pas encore archivée).
 pub async fn fetch_hour(
@@ -193,12 +208,18 @@ pub async fn fetch_hour(
     day: u32,
     hour: u32,
 ) -> Result<HourFetch> {
-    let url = format!("https://data.gharchive.org/{year:04}-{month:02}-{day:02}-{hour:02}.json.gz");
-    let resp = client.get(&url).send().await.with_context(|| format!("GET {url}"))?;
+    let url = hour_url(year, month, day, hour);
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(HourFetch::Unavailable); // heure non archivée (trop récente)
     }
-    let resp = resp.error_for_status().with_context(|| format!("GET {url}"))?;
+    let resp = resp
+        .error_for_status()
+        .with_context(|| format!("GET {url}"))?;
     // seule la version COMPRESSÉE (10-50 Mo) réside en mémoire ; le
     // décompressé (souvent >100 Mo) est consommé ligne par ligne
     let bytes = resp.bytes().await?;
@@ -252,7 +273,11 @@ mod tests {
     #[test]
     fn push_compte_les_vrais_commits() {
         let (_, _, kind) = parse_event_line(PUSH3).unwrap();
-        assert_eq!(kind, EventKind::Push { commits: 3 }, "payload.size = 3 commits");
+        assert_eq!(
+            kind,
+            EventKind::Push { commits: 3 },
+            "payload.size = 3 commits"
+        );
         let (_, _, kind) = parse_event_line(PUSH_NO_SIZE).unwrap();
         assert_eq!(
             kind,
@@ -269,8 +294,14 @@ mod tests {
             EventKind::Ignored,
             "PR fermée/merged : pas une nouvelle PR"
         );
-        assert_eq!(parse_event_line(ISSUE_OPENED).unwrap().2, EventKind::IssueOpened);
-        assert_eq!(parse_event_line(ISSUE_CLOSED).unwrap().2, EventKind::Ignored);
+        assert_eq!(
+            parse_event_line(ISSUE_OPENED).unwrap().2,
+            EventKind::IssueOpened
+        );
+        assert_eq!(
+            parse_event_line(ISSUE_CLOSED).unwrap().2,
+            EventKind::Ignored
+        );
     }
 
     #[test]
@@ -281,14 +312,25 @@ mod tests {
         let agg = aggregate_events([PR_OPENED, ISSUE_OPENED]);
         let e = &agg[&1].events;
         assert_eq!(e.prs, 1, "PR opened doit être comptée via payload.action");
-        assert_eq!(e.issues, 1, "Issue opened doit être comptée via payload.action");
+        assert_eq!(
+            e.issues, 1,
+            "Issue opened doit être comptée via payload.action"
+        );
     }
 
     #[test]
     fn agregat_complet_d_une_heure() {
         let content = [
-            WATCH, PUSH3, PUSH_NO_SIZE, PR_OPENED, ISSUE_OPENED, RELEASE, FORK, CREATE_EVENT,
-            PR_CLOSED_MERGED, ISSUE_CLOSED,
+            WATCH,
+            PUSH3,
+            PUSH_NO_SIZE,
+            PR_OPENED,
+            ISSUE_OPENED,
+            RELEASE,
+            FORK,
+            CREATE_EVENT,
+            PR_CLOSED_MERGED,
+            ISSUE_CLOSED,
         ];
         let agg = aggregate_events(content);
         let e = &agg[&1].events;
@@ -339,5 +381,20 @@ mod tests {
         let from = chrono::NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
         let to = chrono::NaiveDate::from_ymd_opt(2026, 11, 24).unwrap();
         assert_eq!(hours_between(from, to).len(), 48);
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    #[test]
+    fn heure_sans_zero_initial() {
+        assert_eq!(
+            super::hour_url(2026, 11, 3, 7),
+            "https://data.gharchive.org/2026-11-03-7.json.gz"
+        );
+        assert_eq!(
+            super::hour_url(2026, 1, 30, 23),
+            "https://data.gharchive.org/2026-01-30-23.json.gz"
+        );
     }
 }

@@ -1,0 +1,13 @@
+[Unit]
+Description=GitHub Universe — API + frontend (gu-api-server)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/github-universe
+EnvironmentFile=%h/.config/github-universe/env
+ExecStart=%h/github-universe/target/release/gu-api-server
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

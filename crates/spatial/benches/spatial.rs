@@ -1,9 +1,11 @@
 //! Benches du moteur spatial : octree 100k points, culling, picking.
 //! Lancer : cargo bench -p gu-spatial
 
-use criterion::{criterion_group, criterion_main, Criterion};
-use gu_spatial::{morton_decode, morton_encode, Frustum, NodeCode, Octree, Ray, UNIVERSE_HALF_EXTENT};
+use criterion::{Criterion, criterion_group, criterion_main};
 use glam::DVec3;
+use gu_spatial::{
+    Frustum, NodeCode, Octree, Ray, UNIVERSE_HALF_EXTENT, morton_decode, morton_encode,
+};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
@@ -35,7 +37,9 @@ fn c(c: &mut Criterion) {
     });
 
     let pts = rand_points(100_000, 42);
-    g.bench_function("octree_build_100k", |b| b.iter(|| std::hint::black_box(Octree::build(std::hint::black_box(&pts), 12, 32))));
+    g.bench_function("octree_build_100k", |b| {
+        b.iter(|| std::hint::black_box(Octree::build(std::hint::black_box(&pts), 12, 32)))
+    });
 
     let tree = Octree::build(&pts, 12, 32);
     // frustum depuis une caméra éloignée (voit tout) puis proche (culling partiel)
@@ -68,7 +72,10 @@ fn c(c: &mut Criterion) {
         })
     });
 
-    let ray = Ray::new(DVec3::new(0.0, 0.0, 6_000_000.0), DVec3::new(0.0, 0.0, -1.0));
+    let ray = Ray::new(
+        DVec3::new(0.0, 0.0, 6_000_000.0),
+        DVec3::new(0.0, 0.0, -1.0),
+    );
     g.bench_function("octree_pick_100k", |b| {
         b.iter(|| std::hint::black_box(tree.pick(&ray, std::hint::black_box(&pts), 5_000.0)))
     });
@@ -81,7 +88,9 @@ fn c(c: &mut Criterion) {
         })
     });
 
-    g.bench_function("frustum_from_view_proj", |b| b.iter(|| std::hint::black_box(Frustum::from_view_proj(vp_far))));
+    g.bench_function("frustum_from_view_proj", |b| {
+        b.iter(|| std::hint::black_box(Frustum::from_view_proj(vp_far)))
+    });
 
     g.finish();
 }

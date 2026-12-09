@@ -8,10 +8,9 @@
 //! - estimation de taille écran d'un nœud (LOD).
 
 use glam::{DVec3, Mat4, Vec3};
-use std::collections::HashMap;
 
 /// Demi-extent de l'univers (cube [-H, H]^3) en unités monde.
-pub const UNIVERSE_HALF_EXTENT: f64 = 2_000_000.0;
+pub const UNIVERSE_HALF_EXTENT: f64 = 3_000_000.0;
 /// Profondeur maximale de l'octree (21 bits par axe dans un u64 Morton).
 pub const MAX_DEPTH: u8 = 21;
 
@@ -34,7 +33,7 @@ pub fn morton_encode(x: u64, y: u64, z: u64) -> u64 {
 }
 
 /// Décode un code de Morton en 3 coordonnées.
-pub fn morton_decode(mut code: u64) -> (u64, u64, u64) {
+pub fn morton_decode(code: u64) -> (u64, u64, u64) {
     fn compact(mut v: u64) -> u64 {
         v &= 0x1249_2492_4924_9249;
         v = (v ^ (v >> 2)) & 0x10C3_0C30_C30C_30C3;
@@ -65,12 +64,18 @@ impl NodeCode {
         if self.depth == 0 {
             return self;
         }
-        NodeCode { depth: self.depth - 1, code: self.code >> 3 }
+        NodeCode {
+            depth: self.depth - 1,
+            code: self.code >> 3,
+        }
     }
 
     /// Code du i-ème enfant (i in 0..8).
     pub fn child(self, i: u8) -> NodeCode {
-        NodeCode { depth: self.depth + 1, code: (self.code << 3) | (i as u64 & 7) }
+        NodeCode {
+            depth: self.depth + 1,
+            code: (self.code << 3) | (i as u64 & 7),
+        }
     }
 
     /// Index de l'enfant contenant le point (coordonnées grille 21 bits).
@@ -134,17 +139,26 @@ impl Aabb {
     }
     pub fn from_center_half(center: [f64; 3], half: f64) -> Self {
         let c = DVec3::from(center);
-        Self { min: c - DVec3::splat(half), max: c + DVec3::splat(half) }
+        Self {
+            min: c - DVec3::splat(half),
+            max: c + DVec3::splat(half),
+        }
     }
     pub fn contains(&self, p: DVec3) -> bool {
-        p.x >= self.min.x && p.x <= self.max.x
-            && p.y >= self.min.y && p.y <= self.max.y
-            && p.z >= self.min.z && p.z <= self.max.z
+        p.x >= self.min.x
+            && p.x <= self.max.x
+            && p.y >= self.min.y
+            && p.y <= self.max.y
+            && p.z >= self.min.z
+            && p.z <= self.max.z
     }
     pub fn intersects(&self, other: &Aabb) -> bool {
-        self.min.x <= other.max.x && self.max.x >= other.min.x
-            && self.min.y <= other.max.y && self.max.y >= other.min.y
-            && self.min.z <= other.max.z && self.max.z >= other.min.z
+        self.min.x <= other.max.x
+            && self.max.x >= other.min.x
+            && self.min.y <= other.max.y
+            && self.max.y >= other.min.y
+            && self.min.z <= other.max.z
+            && self.max.z >= other.min.z
     }
     /// Rayon du sphère circonscrite (centre = centre de la boîte).
     pub fn bounding_sphere(&self) -> (DVec3, f64) {
@@ -177,14 +191,20 @@ impl Frustum {
             row(3) - row(0), // droite
             row(3) + row(1), // bas
             row(3) - row(1), // haut
-            row(2),           // près (z_clip >= 0)
-            row(3) - row(2),  // loin (z_clip <= w)
+            row(2),          // près (z_clip >= 0)
+            row(3) - row(2), // loin (z_clip <= w)
         ];
-        let mut out = [Plane { n: Vec3::ZERO, d: 0.0 }; 6];
+        let mut out = [Plane {
+            n: Vec3::ZERO,
+            d: 0.0,
+        }; 6];
         for (i, p) in planes.iter().enumerate() {
             let len = p.truncate().length();
             if len > 1e-12 {
-                out[i] = Plane { n: p.truncate() / len, d: p.w / len };
+                out[i] = Plane {
+                    n: p.truncate() / len,
+                    d: p.w / len,
+                };
             }
         }
         Frustum { planes: out }
@@ -227,7 +247,10 @@ pub struct Ray {
 
 impl Ray {
     pub fn new(origin: DVec3, dir: DVec3) -> Self {
-        Self { origin, dir: dir.normalize() }
+        Self {
+            origin,
+            dir: dir.normalize(),
+        }
     }
 
     /// Test slab contre une AABB ; renvoie Some(t) du point d'entrée si touchée.
@@ -300,7 +323,11 @@ impl Octree {
     /// Construit l'octree à partir de points `(id, pos)`.
     pub fn build(points: &[(u64, [f64; 3])], max_depth: u8, leaf_capacity: u32) -> Self {
         let max_depth = max_depth.min(MAX_DEPTH);
-        let mut items: Vec<(u64, u32)> = points.iter().enumerate().map(|(i, p)| (p.0, i as u32)).collect();
+        let mut items: Vec<(u64, u32)> = points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.0, i as u32))
+            .collect();
         let root_aabb = Aabb::from_center_half([0.0; 3], UNIVERSE_HALF_EXTENT);
         let mut centroid = DVec3::ZERO;
         let mut weight = 0.0;
@@ -310,8 +337,21 @@ impl Octree {
         if !points.is_empty() {
             centroid /= points.len() as f64;
         }
-        let root = Self::build_node(NodeCode::ROOT, &mut items, points, root_aabb, max_depth, leaf_capacity, 0, &mut weight);
-        Octree { root, max_depth, leaf_capacity }
+        let root = Self::build_node(
+            NodeCode::ROOT,
+            &mut items,
+            points,
+            root_aabb,
+            max_depth,
+            leaf_capacity,
+            0,
+            &mut weight,
+        );
+        Octree {
+            root,
+            max_depth,
+            leaf_capacity,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -354,16 +394,32 @@ impl Octree {
         for &(id, i) in items.iter() {
             let p = DVec3::from(points[i as usize].1);
             let mut idx = 0usize;
-            if p.x >= c.x { idx |= 1; }
-            if p.y >= c.y { idx |= 2; }
-            if p.z >= c.z { idx |= 4; }
+            if p.x >= c.x {
+                idx |= 1;
+            }
+            if p.y >= c.y {
+                idx |= 2;
+            }
+            if p.z >= c.z {
+                idx |= 4;
+            }
             buckets[idx].push((id, i));
         }
         let mut children: Vec<OctreeNode> = Vec::with_capacity(8);
         for i in 0..8 {
             let child_aabb = Aabb::new(
-                c - h + DVec3::new(if i & 1 != 0 { h.x } else { -h.x }, if i & 2 != 0 { h.y } else { -h.y }, if i & 4 != 0 { h.z } else { -h.z }),
-                c + h + DVec3::new(if i & 1 != 0 { h.x } else { -h.x }, if i & 2 != 0 { h.y } else { -h.y }, if i & 4 != 0 { h.z } else { -h.z }),
+                c - h
+                    + DVec3::new(
+                        if i & 1 != 0 { h.x } else { -h.x },
+                        if i & 2 != 0 { h.y } else { -h.y },
+                        if i & 4 != 0 { h.z } else { -h.z },
+                    ),
+                c + h
+                    + DVec3::new(
+                        if i & 1 != 0 { h.x } else { -h.x },
+                        if i & 2 != 0 { h.y } else { -h.y },
+                        if i & 4 != 0 { h.z } else { -h.z },
+                    ),
             );
             // note: construction directe min/max ci-dessous (plus clair)
             let mn = DVec3::new(
@@ -374,7 +430,16 @@ impl Octree {
             let mx = mn + 2.0 * h;
             let _ = child_aabb;
             let mut w = 0.0;
-            let child = Self::build_node(code.child(i as u8), &mut buckets[i], points, Aabb::new(mn, mx), max_depth, leaf_capacity, depth + 1, &mut w);
+            let child = Self::build_node(
+                code.child(i as u8),
+                &mut buckets[i],
+                points,
+                Aabb::new(mn, mx),
+                max_depth,
+                leaf_capacity,
+                depth + 1,
+                &mut w,
+            );
             children.push(child);
         }
         let arr: Box<[OctreeNode; 8]> = children.try_into().unwrap_or_else(|_| unreachable!());
@@ -444,7 +509,12 @@ impl Octree {
     }
 
     /// Picking : rayon → meilleur (id, distance angulaire cos, distance) parmi les feuilles traversées.
-    pub fn pick(&self, ray: &Ray, points: &[(u64, [f64; 3])], max_radius_world: f64) -> Option<(u64, f64, f64)> {
+    pub fn pick(
+        &self,
+        ray: &Ray,
+        points: &[(u64, [f64; 3])],
+        max_radius_world: f64,
+    ) -> Option<(u64, f64, f64)> {
         let mut best: Option<(u64, f64, f64)> = None;
         fn rec(
             node: &OctreeNode,
@@ -505,7 +575,11 @@ pub fn project(rel: Vec3, vp: Mat4, width: f32, height: f32) -> Option<(f32, f32
     if p.z < 0.0 || p.z > 1.0 {
         return None;
     }
-    Some(((p.x * 0.5 + 0.5) * width, (1.0 - (p.y * 0.5 + 0.5)) * height, p.z))
+    Some((
+        (p.x * 0.5 + 0.5) * width,
+        (1.0 - (p.y * 0.5 + 0.5)) * height,
+        p.z,
+    ))
 }
 
 /// Taille angulaire approximative (en pixels) d'une sphère de rayon `r` à distance `d`.
@@ -516,7 +590,6 @@ pub fn screen_size_px(radius_world: f64, distance: f64, fov_y_rad: f32, height_p
     let r = radius_world / distance;
     let fov = fov_y_rad as f64;
     ((r / (fov / 2.0).tan()) * height_px as f64 * 0.5) as f32
-
 }
 
 #[cfg(test)]
@@ -525,7 +598,14 @@ mod tests {
 
     #[test]
     fn morton_roundtrip() {
-        for (x, y, z) in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (5, 9, 13), ((1 << 20) - 1, 12345, 987654)] {
+        for (x, y, z) in [
+            (0, 0, 0),
+            (1, 0, 0),
+            (0, 1, 0),
+            (0, 0, 1),
+            (5, 9, 13),
+            ((1 << 20) - 1, 12345, 987654),
+        ] {
             let m = morton_encode(x, y, z);
             assert_eq!(morton_decode(m), (x, y, z), "roundtrip {x},{y},{z}");
         }
@@ -548,7 +628,10 @@ mod tests {
 
     #[test]
     fn node_center_within_bounds() {
-        let code = NodeCode { depth: 10, code: 12345 };
+        let code = NodeCode {
+            depth: 10,
+            code: 12345,
+        };
         let c = code.center();
         for v in c {
             assert!(v.abs() <= UNIVERSE_HALF_EXTENT);
@@ -561,20 +644,26 @@ mod tests {
         let pts: Vec<(u64, [f64; 3])> = (0..1000)
             .map(|i| {
                 let a = i as f64 * 0.01;
-                (i, [(a * 1000.0).sin() * 1.5e6, (a * 700.0).cos() * 1.5e6, a * 3000.0 - 1.5e6])
+                (
+                    i,
+                    [
+                        (a * 1000.0).sin() * 1.5e6,
+                        (a * 700.0).cos() * 1.5e6,
+                        a * 3000.0 - 1.5e6,
+                    ],
+                )
             })
             .collect();
         let tree = Octree::build(&pts, 12, 0);
         assert_eq!(tree.root.count, 1000);
         // tous les points retrouvés
-        let mut total = 0;
         fn count(n: &OctreeNode) -> u32 {
             match &n.children {
                 Some(ch) => ch.iter().map(count).sum(),
                 None => n.items.len() as u32,
             }
         }
-        total = count(&tree.root);
+        let total = count(&tree.root);
         assert_eq!(total, 1000);
         // find sur un chemin existant
         let leaf_code = {
@@ -592,7 +681,8 @@ mod tests {
     #[test]
     fn frustum_culling() {
         let proj = glam::camera::rh::proj::directx::perspective(1.0, 1.0, 0.1, 100.0);
-        let view = glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
+        let view =
+            glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Y);
         let f = Frustum::from_view_proj(proj * view);
         // sphère devant la caméra → visible
         assert!(f.sphere_visible(Vec3::new(0.0, 0.0, 0.0), 0.5));

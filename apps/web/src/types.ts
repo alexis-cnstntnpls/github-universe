@@ -70,7 +70,7 @@ export interface LabelHit {
   /** 0 = étoile (repo), 1 = galaxie (communauté) */
   kind: number;
   /** Identité de communauté (galaxie propriétaire du repo, ou la galaxie
-   *  elle-même) : en vue GLOBALE, cliquer un repo ouvre SA galaxie. */
+   *  elle-même). Les repos ne deviennent interactifs qu'en vue galaxie. */
   community: number;
 }
 
@@ -236,6 +236,9 @@ export interface RepoDetail {
   created_at: string | null;
   last_push_at: string | null;
   updated_at: string | null;
+  observed_at: string;
+  is_fresh: boolean;
+  source: string;
   topics: string[];
   homepage: string | null;
   license: string | null;

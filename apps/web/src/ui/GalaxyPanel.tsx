@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
-import type { GalaxyDetail } from '../types';
+import type { GalaxyDetail, GalaxyInfo } from '../types';
 
 const fmtStars = (n: number) => {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)} M`;
@@ -16,10 +16,12 @@ const fmtStars = (n: number) => {
  */
 export default function GalaxyPanel({
   galaxyId,
+  fallback,
   onOpenRepo,
   onClose,
 }: {
   galaxyId: number;
+  fallback?: GalaxyInfo;
   onOpenRepo: (id: number) => void;
   onClose: () => void;
 }) {
@@ -133,6 +135,32 @@ export default function GalaxyPanel({
               </div>
             </section>
           )}
+        </>
+      ) : fallback ? (
+        <>
+          <div className="panel-head">
+            <span
+              className="galaxy-dot"
+              style={{ background: `rgb(${fallback.color.join(',')})`, boxShadow: `0 0 18px rgba(${fallback.color.join(',')},.55)` }}
+            />
+            <div className="panel-title">
+              {fallback.label}
+              <span className="panel-sub">
+                Galaxie {fallback.shape} · {fallback.count.toLocaleString('fr-FR')} repositories
+              </span>
+            </div>
+            <button className="icon-btn" onClick={onClose} aria-label="Fermer">✕</button>
+          </div>
+          <p className="galaxy-intro">
+            Un écosystème en mouvement, structuré autour de ses technologies dominantes.
+          </p>
+          <div className="chip-row">
+            {fallback.keywords.filter((k) => k !== 'synthetic demo').map((keyword) => (
+              <span className="chip" key={keyword}>{keyword}</span>
+            ))}
+            <span className="chip">activité {Math.round(fallback.activity * 100)} %</span>
+          </div>
+          <div className="hint">Sélectionne une étoile pour ouvrir son repository.</div>
         </>
       ) : err ? (
         <div className="hint">{err}</div>

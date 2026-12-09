@@ -14,7 +14,12 @@ use gu_engine::*;
 use std::time::Instant;
 
 fn main() {
-    unsafe { std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json") };
+    unsafe {
+        std::env::set_var(
+            "VK_ICD_FILENAMES",
+            "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        )
+    };
     let args: Vec<String> = std::env::args().collect();
     let n_stars: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let n_frames: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(300);
@@ -26,7 +31,9 @@ fn main() {
         cfg.width = w;
         cfg.height = h;
         cfg.bloom = true;
-        let mut e = Engine::new_headless(w, h, cfg).await.expect("engine headless (lavapipe requis)");
+        let mut e = Engine::new_headless(w, h, cfg)
+            .await
+            .expect("engine headless (lavapipe requis)");
         e.load_synthetic(n_stars, 7);
         e.clear_targets();
 
@@ -73,13 +80,24 @@ fn main() {
 
         println!("=== bench_frame (moteur headless lavapipe, DONNÉES SYNTHÉTIQUES) ===");
         println!("stars={n_stars} frames={n_frames} resolution={w}x{h} bloom=on");
-        println!("frame_ms: mean={mean:.3} p50={p50:.3} p95={p95:.3} p99={p99:.3} min={min:.3} max={max:.3}");
+        println!(
+            "frame_ms: mean={mean:.3} p50={p50:.3} p95={p95:.3} p99={p99:.3} min={min:.3} max={max:.3}"
+        );
         println!("=> FPS moyens: {:.1}", 1000.0 / mean);
         println!(
             "dernier frame: draws={} star_instances={} agg_instances={} tiles={} quality={} render_scale={:.2}",
-            st.draw_calls, st.star_instances, st.agg_instances, st.tiles_loaded, st.quality, st.render_scale
+            st.draw_calls,
+            st.star_instances,
+            st.agg_instances,
+            st.tiles_loaded,
+            st.quality,
+            st.render_scale
         );
-        println!("readback: luminous={lum}/{} ({:.1}%) max_luma={maxv}", w as usize * h as usize, 100.0 * lum as f64 / (w as usize * h as usize) as f64);
+        println!(
+            "readback: luminous={lum}/{} ({:.1}%) max_luma={maxv}",
+            w as usize * h as usize,
+            100.0 * lum as f64 / (w as usize * h as usize) as f64
+        );
         println!("gpu_errors={}", take_uncaptured().len());
         for err in take_uncaptured() {
             eprintln!("  gpu error: {err}");

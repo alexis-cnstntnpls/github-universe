@@ -40,9 +40,14 @@ struct LinkVert {
     lmeta: vec4<u32>, // x = community_id + 1 (0 = mixte), y = 1 si anneau orbital
 };
 
+struct GalaxyInst {
+    center_size: vec4<f32>, color: vec4<f32>, eu: vec4<f32>, ev: vec4<f32>, en: vec4<f32>, gmeta: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> G: Globals;
 @group(1) @binding(0) var<uniform> T: TileU;
 @group(1) @binding(1) var<storage, read> verts: array<LinkVert>;
+@group(2) @binding(1) var<storage, read> galaxies: array<GalaxyInst>;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
@@ -54,7 +59,25 @@ struct VOut {
 @vertex
 fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let v = verts[vi];
-    let world = T.anchor.xyz + v.pos_w.xyz;
+    var world = T.anchor.xyz + v.pos_w.xyz;
+    if (v.lmeta.y == 0u && v.lmeta.x > 0u && v.lmeta.x <= 4096u) {
+        let community = v.lmeta.x - 1u;
+        let gx = galaxies[community];
+        if (u32(gx.gmeta.x) == v.lmeta.x && gx.center_size.w > 0.0) {
+            let local = world + G.cam_pos.xyz - gx.center_size.xyz;
+            let x = dot(local, gx.eu.xyz);
+            let y = dot(local, gx.ev.xyz);
+            let z = dot(local, gx.en.xyz);
+            let spin_dir = select(-1.0, 1.0, (community & 1u) == 0u);
+            let angle = G.time * (0.035 + 0.030 * fract(f32(community) * 0.381966)) * spin_dir;
+            let cs = cos(angle);
+            let sn = sin(angle);
+            world = gx.center_size.xyz
+                + gx.eu.xyz * (x * cs - y * sn)
+                + gx.ev.xyz * (x * sn + y * cs)
+                + gx.en.xyz * z - G.cam_pos.xyz;
+        }
+    }
     var out: VOut;
     out.clip = G.view_proj * vec4<f32>(world, 1.0);
     out.w = v.pos_w.w;

@@ -48,10 +48,20 @@ struct StarInst {
     community: u32,
 };
 
+struct GalaxyInst {
+    center_size: vec4<f32>,
+    color: vec4<f32>,
+    eu: vec4<f32>,
+    ev: vec4<f32>,
+    en: vec4<f32>,
+    gmeta: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> G: Globals;
 @group(0) @binding(1) var<storage, read> filter_langs: array<u32>;
 @group(1) @binding(0) var<uniform> T: TileU;
 @group(1) @binding(1) var<storage, read> inst: array<StarInst>;
+@group(2) @binding(1) var<storage, read> galaxies: array<GalaxyInst>;
 
 const FLAG_SUPERNOVA = 1u;
 const FLAG_COMET = 2u;
@@ -76,7 +86,32 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
     let c = corners[vi];
     let s = inst[ii];
 
-    let world = T.anchor.xyz + s.pos_size.xyz;
+    var world = T.anchor.xyz + s.pos_size.xyz;
+    let focus_on = G.focus.w > 0.5;
+
+    // La poussière et les repositories partagent exactement la même rotation
+    // dans la base 3D persistée de leur galaxie. Le calcul reste au vertex :
+    // aucun coût fragmentaire supplémentaire.
+    if (s.community < 4096u) {
+        let gx = galaxies[s.community];
+        if (u32(gx.gmeta.x) == s.community + 1u && gx.center_size.w > 0.0) {
+            let world_abs = world + G.cam_pos.xyz;
+            let local = world_abs - gx.center_size.xyz;
+            let x = dot(local, gx.eu.xyz);
+            let y = dot(local, gx.ev.xyz);
+            let z = dot(local, gx.en.xyz);
+            let spin_dir = select(-1.0, 1.0, (s.community & 1u) == 0u);
+            let spin_speed = 0.035 + 0.030 * fract(f32(s.community) * 0.381966);
+            let angle = G.time * spin_speed * spin_dir;
+            let cs = cos(angle);
+            let sn = sin(angle);
+            let rotated_abs = gx.center_size.xyz
+                + gx.eu.xyz * (x * cs - y * sn)
+                + gx.ev.xyz * (x * sn + y * cs)
+                + gx.en.xyz * z;
+            world = rotated_abs - G.cam_pos.xyz;
+        }
+    }
     let clip = G.view_proj * vec4<f32>(world, 1.0);
 
     var out0: VOut;
@@ -89,8 +124,23 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
         return out0;
     }
 
-    let focus_on = G.focus.w > 0.5;
     if (focus_on && u32(G.focus.w) - 1u != s.community) {
+        out0.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
+        out0.uv = c;
+        out0.color = vec4<f32>(0.0);
+        out0.misc = vec4<f32>(0.0);
+        out0.extra = vec4<f32>(0.0);
+        return out0;
+    }
+
+    // Aperçu hiérarchique : depuis l'atlas, un échantillon stable suffit à
+    // dessiner la silhouette d'une galaxie. Afficher chaque repository à
+    // cette distance provoquait des milliers de fragments superposés et des
+    // amas blancs. Les hubs/supernovæ restent toujours visibles ; toutes les
+    // étoiles réapparaissent en zoom ou dans une galaxie isolée.
+    let landmark = (s.flags & (FLAG_SUPERNOVA | FLAG_HUB)) != 0u;
+    let preview_hash = fract(s.pulse * 0.75487766 + f32(s.lang) * 0.11369);
+    if (!focus_on && G.view_scale > 5.75 && !landmark && preview_hash > 0.12) {
         out0.clip = vec4<f32>(4.0e9, 4.0e9, 0.0, 1.0);
         out0.uv = c;
         out0.color = vec4<f32>(0.0);
@@ -123,9 +173,12 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
     }
 
     let w = clip.w;
-    var base_px = clamp(size_world * G.proj_scale / w, 1.1, 46.0);
+    // Dans l'atlas, une étoile proche ne doit pas couvrir le trou noir. Le
+    // plafond remonte lorsque l'utilisateur plonge vraiment vers un repo.
+    let atlas_cap = mix(46.0, 2.2, smoothstep(5.25, 5.85, G.view_scale));
+    var base_px = clamp(size_world * G.proj_scale / w, 1.1, atlas_cap);
     if (focus_on) {
-        base_px = clamp(base_px * 2.5, 1.2, 64.0);
+        base_px = clamp(base_px * 1.65, 1.2, 38.0);
     }
 
     if ((s.flags & FLAG_SAMPLED) != 0u) {
@@ -144,14 +197,14 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
         out_s.clip = vec4<f32>(clip.xy + ndc_s * w, clip.zw);
         out_s.uv = c;
         out_s.color = gu_unpack_rgba(s.color);
-        out_s.misc = vec4<f32>(s.intensity * (0.55 * lod_out + 0.45) * select(1.0, 1.3, focus_on), s.pulse, bitcast<f32>(s.flags), mode);
+        out_s.misc = vec4<f32>(s.intensity * (0.55 * lod_out + 0.45) * select(0.62, 1.12, focus_on), s.pulse, bitcast<f32>(s.flags), mode);
         out_s.extra = vec4<f32>(base_px, sp, 1.0, 0.0);
         return out_s;
     }
 
-    var sprite_px = max(base_px * 1.55, 2.0);
+    var sprite_px = max(base_px * 1.42, 1.8);
     if (mode > 0.5) {
-        sprite_px = mix(base_px * 1.8, base_px * 2.9, smoothstep(1.5, 6.0, base_px));
+        sprite_px = mix(base_px * 1.62, base_px * 2.35, smoothstep(1.5, 6.0, base_px));
         if ((s.flags & FLAG_HALO) == 0u && base_px < 2.0) {
             sprite_px = 0.0;
         }
@@ -165,7 +218,7 @@ fn vertex_common(vi: u32, ii: u32, mode: f32) -> VOut {
     }
     out.uv = c;
     out.color = gu_unpack_rgba(s.color);
-    out.misc = vec4<f32>(s.intensity * select(1.0, 1.32, focus_on), s.pulse, bitcast<f32>(s.flags), mode);
+    out.misc = vec4<f32>(s.intensity * select(0.62, 1.15, focus_on), s.pulse, bitcast<f32>(s.flags), mode);
     out.extra = vec4<f32>(base_px, sprite_px, 1.0, 0.0);
     return out;
 }
@@ -198,10 +251,10 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let rgb = clamp(in.color.rgb * 1.18 + vec3<f32>(0.02, 0.02, 0.05), vec3<f32>(0.0), vec3<f32>(1.0));
 
     if (mode < 0.5) {
-        let crisp = 1.0 - smoothstep(0.72, 0.98, r);
-        let limb = (1.0 - smoothstep(0.24, 0.98, r)) * 1.08;
+        let crisp = 1.0 - smoothstep(0.80, 0.96, r);
+        let limb = (1.0 - smoothstep(0.30, 0.96, r)) * 1.06;
         let core = mix(crisp, limb, smoothstep(2.6, 7.0, base_px));
-        let glow = exp(-r2 * 9.0) * 0.10;
+        let glow = exp(-r2 * 12.0) * 0.055;
 
         // Étoile résolue à l'écran (base_px > ~7) : véritable surface stellaire
         // procédurale — granulation (cellules de convection), taches sombres,
@@ -256,8 +309,8 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         return vec4<f32>(col * lum, 1.0);
     } else {
         let halo_gate = smoothstep(2.0, 6.5, base_px);
-        let corona = exp(-r2 * 4.2) * 0.045 * halo_gate;
-        let inner = exp(-r2 * 20.0) * 0.07 * halo_gate;
+        let corona = exp(-r2 * 5.5) * 0.026 * halo_gate;
+        let inner = exp(-r2 * 24.0) * 0.045 * halo_gate;
         let lum = min((corona + inner) * intensity * edge * in.extra.z, 4.0);
         return vec4<f32>(rgb * lum, 1.0);
     }

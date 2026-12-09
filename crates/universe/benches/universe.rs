@@ -6,9 +6,11 @@
 //!
 //! Lancer : cargo bench -p gu-universe
 
-use criterion::{criterion_group, criterion_main, Criterion};
-use gu_universe::{cosine, knn_graph, layout_universe, build_feature_space, RepoFeatures, SparseVec, SparseIndex, Tfidf};
-use std::collections::HashMap;
+use criterion::{Criterion, criterion_group, criterion_main};
+use gu_universe::{
+    RepoFeatures, SparseIndex, SparseVec, Tfidf, build_feature_space, cosine, knn_graph,
+    layout_universe,
+};
 
 /// Corpus synthétique : 2 000 mots, 40 tirés uniformément par document —
 /// après le filtre idf les vecteurs gardent ~40 termes non nuls et les
@@ -86,7 +88,10 @@ fn c(c: &mut Criterion) {
 
     // kNN via index inversé — paliers de l'audit : 1 000 / 10 000 / 100 000
     let mut knn = c.benchmark_group("universe_knn");
-    for (label, n, k) in [("knn_graph_1k_k8", 1_000usize, 8usize), ("knn_graph_10k_k8", 10_000, 8)] {
+    for (label, n, k) in [
+        ("knn_graph_1k_k8", 1_000usize, 8usize),
+        ("knn_graph_10k_k8", 10_000, 8),
+    ] {
         let v = vecs_for(n);
         knn.sample_size(30);
         knn.bench_function(label, |b| {

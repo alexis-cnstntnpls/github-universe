@@ -8,11 +8,13 @@
 //! `aggs[1..]` = agrégats des enfants. Les étoiles d'une tuile sont les
 //! repos du nœud (tuile feuille) ou du sous-arbre (tuile peu profonde).
 
-use glam::{DVec3, Vec3};
+use glam::DVec3;
 use gu_data_model::wire::{RegionTile, WireAgg, WireStar};
 use gu_data_model::{GalaxyInfo, RepoId, UniverseMeta};
-use gu_renderer::{AggInstGpu, DrawList, LinkDraw, LinkVertGpu, StarDraw, StarInstGpu, MAX_TILE_SLOTS};
-use gu_spatial::{screen_size_px, Frustum, NodeCode, Ray, UNIVERSE_HALF_EXTENT};
+use gu_renderer::{
+    AggInstGpu, DrawList, LinkDraw, LinkVertGpu, MAX_TILE_SLOTS, StarDraw, StarInstGpu,
+};
+use gu_spatial::{Frustum, NodeCode, Ray, screen_size_px};
 
 /// Bit « étoile échantillonnée » (nuage de forme d'une galaxie lointaine).
 /// Doit rester synchronisé avec `gu_api::FLAG_SAMPLED`.
@@ -59,6 +61,30 @@ pub struct Tile {
 // ---------------------------------------------------------------------------
 
 impl ClientUniverse {
+    /// Position affichée d'un point appartenant à une galaxie animée.
+    ///
+    /// Cette formule est volontairement identique à celle des shaders
+    /// `stars`, `links` et `aggregate` : le rendu, les labels et le picking
+    /// restent verrouillés dans le même plan 3D pendant la rotation.
+    pub fn rotated_world(&self, world: [f64; 3], community: u32, time: f32) -> [f64; 3] {
+        let Some(g) = self.galaxies.iter().find(|g| g.id == community) else {
+            return world;
+        };
+        let center = DVec3::from(g.centroid);
+        let eu = DVec3::from(g.basis[0]);
+        let ev = DVec3::from(g.basis[1]);
+        let en = DVec3::from(g.basis[2]);
+        let local = DVec3::from(world) - center;
+        let x = local.dot(eu);
+        let y = local.dot(ev);
+        let z = local.dot(en);
+        let direction = if community & 1 == 0 { 1.0 } else { -1.0 };
+        let speed = 0.035 + 0.030 * ((community as f32 * 0.381_966).fract());
+        let angle = (time * speed * direction) as f64;
+        let (sn, cs) = angle.sin_cos();
+        (center + eu * (x * cs - y * sn) + ev * (x * sn + y * cs) + en * z).to_array()
+    }
+
     /// Étoile complète par id dans les tuiles chargées (position MONDE incluse).
     pub fn star_info(&self, id: RepoId) -> Option<(WireStar, [f64; 3])> {
         for t in self.tiles.values() {
@@ -68,7 +94,7 @@ impl ClientUniverse {
                     t.anchor[1] + s.pos[1] as f64,
                     t.anchor[2] + s.pos[2] as f64,
                 ];
-                return Some((s.clone(), world));
+                return Some((*s, world));
             }
         }
         None
@@ -110,7 +136,7 @@ impl ClientUniverse {
                 if d > radius {
                     continue;
                 }
-                if best.map_or(true, |(bs, _)| s.size > bs) {
+                if best.is_none_or(|(bs, _)| s.size > bs) {
                     best = Some((s.size, s.id));
                 }
             }
@@ -229,7 +255,10 @@ impl ClientUniverse {
     /// Ingère une tuile binaire (format GUR1). Renvoie le nombre d'étoiles.
     pub fn ingest_region(&mut self, bytes: &[u8]) -> Result<usize, gu_data_model::wire::WireError> {
         let tile = RegionTile::decode(bytes)?;
-        let code = NodeCode { depth: tile.depth, code: tile.node_code };
+        let code = NodeCode {
+            depth: tile.depth,
+            code: tile.node_code,
+        };
         let n = tile.stars.len();
 
         // agrégat self : aggs[0] si fourni, sinon calculé depuis les étoiles
@@ -276,16 +305,19 @@ impl ClientUniverse {
         }
         self.pending.remove(&code);
         self.tile_last_use.insert(code, self.frame_no);
-        self.tiles.insert(code, Tile {
+        self.tiles.insert(
             code,
-            anchor: tile.anchor,
-            stars: tile.stars,
-            names: tile.names,
-            aggs,
-            links: tile.links,
-            slot: None,
-            self_agg,
-        });
+            Tile {
+                code,
+                anchor: tile.anchor,
+                stars: tile.stars,
+                names: tile.names,
+                aggs,
+                links: tile.links,
+                slot: None,
+                self_agg,
+            },
+        );
         self.evict_cpu_tiles();
         Ok(n)
     }
@@ -336,8 +368,17 @@ impl ClientUniverse {
             s
         } else {
             // Evict the least recently used non-root GPU tile, not a random HashMap entry.
-            let victim = self.slot_of.iter().filter(|(c, _)| **c != NodeCode::ROOT)
-                .min_by_key(|(c, _)| (self.tile_last_use.get(*c).copied().unwrap_or(0), std::cmp::Reverse(c.depth), c.code))
+            let victim = self
+                .slot_of
+                .iter()
+                .filter(|(c, _)| **c != NodeCode::ROOT)
+                .min_by_key(|(c, _)| {
+                    (
+                        self.tile_last_use.get(*c).copied().unwrap_or(0),
+                        std::cmp::Reverse(c.depth),
+                        c.code,
+                    )
+                })
                 .map(|(c, s)| (*c, *s));
             match victim {
                 Some((c, s)) => {
@@ -363,7 +404,6 @@ impl ClientUniverse {
     // ------------------------------------------------------------------
     // Machine d'état du streaming
     // ------------------------------------------------------------------
-
 
     /// Une tuile manquante peut-elle être demandée maintenant ?
     /// false si : chargée, confirmée vide, en vol, en backoff, ou morte.
@@ -394,10 +434,11 @@ impl ClientUniverse {
 
     /// Marque une demande comme émise (en vol), avec une tentative de plus.
     pub fn emit_request(&mut self, code: NodeCode) {
-        let p = self
-            .pending
-            .entry(code)
-            .or_insert(TilePending { attempts: 0, age_s: 0.0, permanent: false });
+        let p = self.pending.entry(code).or_insert(TilePending {
+            attempts: 0,
+            age_s: 0.0,
+            permanent: false,
+        });
         p.attempts += 1;
         p.age_s = 0.0;
     }
@@ -470,7 +511,11 @@ impl ClientUniverse {
                 // réponse non sollicitée (rare) : compte comme une tentative échouée
                 self.pending.insert(
                     key,
-                    TilePending { attempts: 1, age_s: TilePending::TIMEOUT_S, permanent: false },
+                    TilePending {
+                        attempts: 1,
+                        age_s: TilePending::TIMEOUT_S,
+                        permanent: false,
+                    },
                 );
             }
             Some(p) => {
@@ -535,7 +580,9 @@ impl ClientUniverse {
         &self,
         code: NodeCode,
     ) -> (Vec<StarInstGpu>, Vec<AggInstGpu>, Vec<LinkVertGpu>) {
-        let Some(tile) = self.tiles.get(&code) else { return (vec![], vec![], vec![]) };
+        let Some(tile) = self.tiles.get(&code) else {
+            return (vec![], vec![], vec![]);
+        };
         let stars: Vec<StarInstGpu> = tile
             .stars
             .iter()
@@ -574,8 +621,11 @@ impl ClientUniverse {
             })
             .collect();
         // liens : lignes entre étoiles de la tuile (positions relatives à l'ancre)
-        let star_of: HashMap<u64, ([f32; 3], u16)> =
-            tile.stars.iter().map(|s| (s.id, (s.pos, s.community))).collect();
+        let star_of: HashMap<u64, ([f32; 3], u16)> = tile
+            .stars
+            .iter()
+            .map(|s| (s.id, (s.pos, s.community)))
+            .collect();
         let mut links = Vec::new();
         for l in &tile.links {
             if let (Some(&(a, ca)), Some(&(b, cb))) = (star_of.get(&l.a), star_of.get(&l.b)) {
@@ -642,8 +692,8 @@ impl ClientUniverse {
                         requested_this_frame += 1;
                     }
                     // dessine l'agrégat du parent si disponible
-                    if let Some((slot, idx, hidden)) = parent_hint {
-                        if budget > 0 && !hidden {
+                    if let Some((slot, idx, hidden)) = parent_hint
+                        && budget > 0 && !hidden {
                             draws.agg_draws.push(StarDraw {
                                 slot: slot as u32,
                                 first_instance: idx,
@@ -651,7 +701,6 @@ impl ClientUniverse {
                             });
                             budget -= 1;
                         }
-                    }
                 }
                 Some(t) => {
                     let Some(slot) = t.slot else { continue };
@@ -663,7 +712,8 @@ impl ClientUniverse {
 
                     if split {
                         // éclate en enfants ; l'agrégat self s'estompe progressivement
-                        let blend = smootherstep01((px - params.split_px * 0.75) / (params.split_px * 0.5));
+                        let blend =
+                            smootherstep01((px - params.split_px * 0.75) / (params.split_px * 0.5));
                         draws.slot_fades.push((slot as u32, blend));
                         if budget > 0 && t.self_agg.flags & 128 == 0 && blend < 0.95 {
                             draws.agg_draws.push(StarDraw {
@@ -674,15 +724,20 @@ impl ClientUniverse {
                             budget -= 1;
                         }
                         for (i, agg) in t.aggs.iter().enumerate().skip(1) {
-                            let child = NodeCode { depth: code.depth + 1, code: agg.code };
+                            let child = NodeCode {
+                                depth: code.depth + 1,
+                                code: agg.code,
+                            };
                             stack.push((child, Some((slot, i as u32, agg.flags & 128 != 0))));
                         }
                     } else {
                         draws.slot_fades.push((slot as u32, 0.0));
                         // A fully resolved leaf already has its real stars. Drawing its
                         // aggregate too creates false luminous blobs and redundant draws.
-                        let resolved_leaf = !has_children && px > params.star_px
-                            && !t.stars.is_empty() && t.stars.len() <= budget
+                        let resolved_leaf = !has_children
+                            && px > params.star_px
+                            && !t.stars.is_empty()
+                            && t.stars.len() <= budget
                             && t.stars.iter().all(|s| s.flags & FLAG_SAMPLED == 0);
                         if !resolved_leaf && px > 1.0 && budget > 0 && t.self_agg.flags & 128 == 0 {
                             draws.agg_draws.push(StarDraw {
@@ -703,7 +758,10 @@ impl ClientUniverse {
                                     instance_count: take,
                                 });
                                 // The halo shader discards all preview stars; skip the draw entirely.
-                                if t.stars[..take as usize].iter().any(|s| s.flags & FLAG_SAMPLED == 0) {
+                                if t.stars[..take as usize]
+                                    .iter()
+                                    .any(|s| s.flags & FLAG_SAMPLED == 0)
+                                {
                                     draws.halo_draws.push(StarDraw {
                                         slot: slot as u32,
                                         first_instance: 0,
@@ -714,7 +772,11 @@ impl ClientUniverse {
                             }
                         }
                         // liens (tuiles profondes uniquement — évite le fouillis en vue globale)
-                        if !t.links.is_empty() && px > params.split_px * 1.4 && code.depth >= 4 && t.slot.is_some() {
+                        if !t.links.is_empty()
+                            && px > params.split_px * 1.4
+                            && code.depth >= 4
+                            && t.slot.is_some()
+                        {
                             draws.link_draws.push(LinkDraw {
                                 slot: slot as u32,
                                 first_vertex: 0,
@@ -730,7 +792,10 @@ impl ClientUniverse {
                             // émission après libération — évite le conflit d'emprunt
                             let mut wanted: Vec<NodeCode> = Vec::new();
                             for agg in t.aggs.iter().skip(1) {
-                                let child = NodeCode { depth: code.depth + 1, code: agg.code };
+                                let child = NodeCode {
+                                    depth: code.depth + 1,
+                                    code: agg.code,
+                                };
                                 if requested_this_frame < params.max_requests_per_frame
                                     && self.tile_requestable(child)
                                 {
@@ -750,8 +815,7 @@ impl ClientUniverse {
         (draws, requests)
     }
 
-    /// Picking CPU : rayon → meilleure étoile (par angle angulaire).
-
+    /// Vrai si l'étoile passe les filtres langage / popularité actifs.
     fn star_passes_filter(s: &WireStar, filter_langs: &[u32], filter_min_stars_log: f32) -> bool {
         if !filter_langs.is_empty() && !filter_langs.contains(&(s.lang as u32)) {
             return false;
@@ -777,11 +841,15 @@ impl ClientUniverse {
         proj_scale: f32,
         star_scale: f32,
         focus: Option<super::FocusGalaxy>,
+        time: f32,
         filter_langs: &[u32],
         filter_min_stars_log: f32,
     ) -> Option<ScreenPick> {
         let mut best: Option<(RepoId, [f64; 3], f32, f32)> = None; // id, pos, d2, depth_z
-        for tile in self.tiles.values() {
+        // En vue Univers, les repositories sont volontairement absents du
+        // picking : seul le disque d'une galaxie peut être ciblé. Ils
+        // deviennent interactifs une fois la galaxie ouverte.
+        for tile in self.tiles.values().filter(|_| focus.is_some()) {
             if tile.slot.is_none() {
                 continue; // tuile non rendue
             }
@@ -792,7 +860,7 @@ impl ClientUniverse {
                 if !Self::star_passes_filter(s, filter_langs, filter_min_stars_log) {
                     continue;
                 }
-                let world = [
+                let mut world = [
                     tile.anchor[0] + s.pos[0] as f64,
                     tile.anchor[1] + s.pos[1] as f64,
                     tile.anchor[2] + s.pos[2] as f64,
@@ -801,15 +869,18 @@ impl ClientUniverse {
                     if s.community as u32 != f.community {
                         continue;
                     }
+                    world = self.rotated_world(world, s.community as u32, time);
                 }
                 let rel = (DVec3::from(world) - cam_pos).as_vec3();
                 let dist = rel.length().max(1.0);
                 let mut base_px = (s.size * star_scale * proj_scale / dist).clamp(1.1, 46.0);
                 if focus.is_some() {
-                    base_px = (base_px * 2.5).clamp(1.2, 64.0);
+                    base_px = (base_px * 1.65).clamp(1.2, 38.0);
                 }
                 let hit_r = PICK_RADIUS_PX.max(base_px * 0.75);
-                let Some((sx, sy, sz)) = gu_spatial::project(rel, view_proj, width, height) else { continue };
+                let Some((sx, sy, sz)) = gu_spatial::project(rel, view_proj, width, height) else {
+                    continue;
+                };
                 let dx = sx - px;
                 let dy = sy - py;
                 let d2 = dx * dx + dy * dy;
@@ -832,8 +903,19 @@ impl ClientUniverse {
             }
         }
         if let Some((id, pos, _, _)) = &best {
-            let name = self.by_id.get(id).map(|(_, n)| n.clone()).unwrap_or_default();
-            return Some(ScreenPick { kind: 0, id: *id, pos: *pos, radius: 0.0, name, screen: [px, py] });
+            let name = self
+                .by_id
+                .get(id)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_default();
+            return Some(ScreenPick {
+                kind: 0,
+                id: *id,
+                pos: *pos,
+                radius: 0.0,
+                name,
+                screen: [px, py],
+            });
         }
         // pas d'étoile : teste les galaxies (disque projeté)
         let mut best_g: Option<(usize, [f64; 3], f32, f32)> = None; // idx, centroid, radius, dist
@@ -841,18 +923,20 @@ impl ClientUniverse {
         for (gi, g) in self.galaxies.iter().enumerate() {
             // vue isolée : seules les galaxies de la MÊME identité sont
             // cliquables (les autres sont masquées au rendu)
-            if let Some(f) = focus {
-                if g.id != f.community {
+            if let Some(f) = focus
+                && g.id != f.community {
                     continue;
                 }
-            }
             let rel = (DVec3::from(g.centroid) - cam_pos).as_vec3();
             let dist = rel.length().max(1.0);
-            let screen_r = g.radius as f32 * proj_scale / dist as f32;
+            let visual_scale = if focus.is_some() { 1.0 } else { 1.38 };
+            let screen_r = g.radius as f32 * visual_scale * proj_scale / dist;
             if screen_r < GALAXY_PICK_MIN_PX {
                 continue; // galaxie trop petite/lointaine pour être cliquée individuellement
             }
-            let Some((sx, sy, _)) = gu_spatial::project(rel, view_proj, width, height) else { continue };
+            let Some((sx, sy, _)) = gu_spatial::project(rel, view_proj, width, height) else {
+                continue;
+            };
             let dx = sx - px;
             let dy = sy - py;
             let d = (dx * dx + dy * dy).sqrt();
@@ -876,7 +960,13 @@ impl ClientUniverse {
         None
     }
 
-    pub fn pick(&self, ray: &Ray, cam_pos: DVec3, fov_y: f32, view_height_px: f32) -> Option<(RepoId, [f64; 3], f64)> {
+    pub fn pick(
+        &self,
+        ray: &Ray,
+        _cam_pos: DVec3,
+        fov_y: f32,
+        view_height_px: f32,
+    ) -> Option<(RepoId, [f64; 3], f64)> {
         let min_cos = (2.0f64 / view_height_px as f64 / (fov_y as f64 / 2.0).tan()).cos(); // ~2px d'ouverture
         let mut best: Option<(RepoId, [f64; 3], f64)> = None;
         for tile in self.tiles.values() {
@@ -895,7 +985,9 @@ impl ClientUniverse {
                     continue;
                 }
                 // rayon angulaire effectif de l'étoile (taille monde, min 1.5px)
-                let size_ang = (s.size as f64 / dist).atan().max(1.5 / view_height_px as f64 / (fov_y as f64 / 2.0).tan());
+                let size_ang = (s.size as f64 / dist)
+                    .atan()
+                    .max(1.5 / view_height_px as f64 / (fov_y as f64 / 2.0).tan());
                 let cosang = ray.dir.dot(to / dist);
                 let cos_limit = (size_ang).cos().max(min_cos);
                 if cosang >= cos_limit {
@@ -928,6 +1020,7 @@ impl ClientUniverse {
         proj_scale: f32,
         star_scale: f32,
         focus: Option<super::FocusGalaxy>,
+        time: f32,
         filter_langs: &[u32],
         filter_min_stars_log: f32,
         visible_stars: &[StarDraw],
@@ -940,8 +1033,12 @@ impl ClientUniverse {
                 *entry = Some((draw.first_instance as usize, draw.instance_count as usize));
             }
         }
-        for tile in self.tiles.values() {
-            let Some((first, count)) = tile.slot.and_then(|s| visible.get(s).copied().flatten()) else { continue; };
+        // Même règle que le picking : aucun label de repository dans l'Univers.
+        for tile in self.tiles.values().filter(|_| focus.is_some()) {
+            let Some((first, count)) = tile.slot.and_then(|s| visible.get(s).copied().flatten())
+            else {
+                continue;
+            };
             for (i, s) in tile.stars.iter().enumerate().skip(first).take(count) {
                 if s.flags & gu_api_sampled_flag() != 0 {
                     continue;
@@ -956,20 +1053,22 @@ impl ClientUniverse {
                 if focus.is_some() && !in_focus {
                     continue;
                 }
-                let world = [
+                let mut world = [
                     tile.anchor[0] + s.pos[0] as f64,
                     tile.anchor[1] + s.pos[1] as f64,
                     tile.anchor[2] + s.pos[2] as f64,
                 ];
+                if in_focus {
+                    world = self.rotated_world(world, s.community as u32, time);
+                }
                 let rel = (DVec3::from(world) - cam_pos).as_vec3();
                 let dist = rel.length().max(1.0);
-                let mut base_px =
-                    (s.size * star_scale * proj_scale / dist).clamp(1.1, 46.0);
+                let mut base_px = (s.size * star_scale * proj_scale / dist).clamp(1.1, 46.0);
                 if in_focus {
-                    base_px = (base_px * 2.5).clamp(1.2, 64.0);
+                    base_px = (base_px * 1.65).clamp(1.2, 38.0);
                 }
-                let halo_gate = ((base_px - 2.0) / 4.0).clamp(0.0, 1.0);
-                let sprite_px = (base_px * 1.55).max(base_px * (1.8 + 1.1 * halo_gate));
+                let halo_gate = ((base_px - 1.5) / 4.5).clamp(0.0, 1.0);
+                let sprite_px = (base_px * 1.42).max(base_px * (1.62 + (2.35 - 1.62) * halo_gate));
                 if sprite_px < min_sprite_px {
                     continue;
                 }
@@ -978,53 +1077,64 @@ impl ClientUniverse {
                     if name.is_empty() {
                         continue;
                     }
-                    out.push((s.id, name, sx, sy, sprite_px * (0.5 + s.intensity), 0, s.community as u32));
+                    out.push((
+                        s.id,
+                        name,
+                        sx,
+                        sy,
+                        sprite_px * (0.5 + s.intensity),
+                        0,
+                        s.community as u32,
+                    ));
                 }
             }
         }
         out.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
-        // Anti-chevauchement écran pour garder les labels lisibles
-        let mut kept: Vec<(RepoId, String, f32, f32, f32, u8, u32)> = Vec::with_capacity(budget);
+
+        // Les galaxies sont la carte de l'univers, pas un fallback : leur nom
+        // reste présent dès que leur centre est projetable. Elles passent avant
+        // les repositories, qui conservent leur budget contextuel.
+        let mut kept: Vec<(RepoId, String, f32, f32, f32, u8, u32)> =
+            Vec::with_capacity(budget.max(self.galaxies.len()));
+        let mut gals: Vec<(RepoId, String, f32, f32, f32, u8, u32)> = Vec::new();
+        for g in &self.galaxies {
+            if let Some(f) = focus
+                && g.id != f.community {
+                    continue;
+                }
+            let rel = (DVec3::from(g.centroid) - cam_pos).as_vec3();
+            let dist = rel.length().max(1.0);
+            if let Some((sx, sy, _z)) = gu_spatial::project(rel, view_proj, width, height) {
+                let visual_scale = if focus.is_some() { 1.0 } else { 1.38 };
+                let screen_r = g.radius as f32 * visual_scale * proj_scale / dist;
+                gals.push((g.id as RepoId, g.label.clone(), sx, sy, screen_r, 1, g.id));
+            }
+        }
+        gals.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
+        kept.extend(gals.into_iter().take(16));
+
+        // Anti-chevauchement pour les labels de repositories uniquement.
         for item in out {
             if kept.len() >= budget {
                 break;
             }
-            let overlaps = kept.iter().any(|k| (k.2 - item.2).abs() < 86.0 && (k.3 - item.3).abs() < 22.0);
+            let overlaps = kept.iter().any(|k| {
+                (k.2 - item.2).abs() < if k.5 == 1 { 118.0 } else { 86.0 }
+                    && (k.3 - item.3).abs() < 24.0
+            });
             if !overlaps {
                 kept.push(item);
             }
         }
-        if kept.is_empty() && focus.is_none() {
-            let mut gals: Vec<(RepoId, String, f32, f32, f32, u8, u32)> = Vec::new();
-            for g in &self.galaxies {
-                let rel = (DVec3::from(g.centroid) - cam_pos).as_vec3();
-                let dist = rel.length().max(1.0);
-                let screen_r = g.radius as f32 * proj_scale / dist;
-                if screen_r < 12.0 || screen_r > width.max(height) * 1.5 {
-                    continue;
-                }
-                if let Some((sx, sy, _z)) = gu_spatial::project(rel, view_proj, width, height) {
-                    gals.push((g.id as RepoId, g.label.clone(), sx, sy, screen_r, 1, g.id as u32));
-                }
-            }
-            gals.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
-            for item in gals {
-                if kept.len() >= 16 {
-                    break;
-                }
-                let overlaps = kept.iter().any(|k| (k.2 - item.2).abs() < 110.0 && (k.3 - item.3).abs() < 26.0);
-                if !overlaps {
-                    kept.push(item);
-                }
-            }
-        }
-        kept.into_iter().map(|(id, n, x, y, _, k, c)| (id, n, x, y, k, c)).collect()
+        kept.into_iter()
+            .map(|(id, n, x, y, _, k, c)| (id, n, x, y, k, c))
+            .collect()
     }
 
     /// Galaxie possédant une ÉTOILE, résolue par IDENTITÉ de communauté
     /// (celle de la tuile chargée contenant le repo) → (community_id,
-    /// label, centre, rayon). Sert au picking en vue globale : cliquer un
-    /// repo sans avoir ouvert sa galaxie ouvre LA GALAXIE (règle produit).
+    /// label, centre, rayon). Utilitaire d'identité pour la navigation et
+    /// les diagnostics ; les repositories ne sont pas cliquables en Univers.
     pub fn galaxy_of_star(&self, repo_id: RepoId) -> Option<(u32, String, [f64; 3], f32)> {
         let mut community: Option<u16> = None;
         'outer: for tile in self.tiles.values() {
@@ -1065,9 +1175,7 @@ mod tests {
         assert!(u.tile_requestable(code));
     }
 
-    /// Règle produit : en vue globale, cliquer une étoile ouvre SA GALAXIE —
-    /// la résolution doit être EXACTE (community_id de la tuile), pas
-    /// géométrique, et silencieusement absente si la galaxie est inconnue.
+    /// Résolution exacte de la communauté d'une étoile (utilitaire de données).
     #[test]
     fn galaxy_of_star_par_identite_de_communaute() {
         use bytemuck::Zeroable;
@@ -1085,7 +1193,8 @@ mod tests {
             activity: 0.0,
             basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
         });
-        u.by_id.insert(42, ([1.2e6, 0.0, 0.0], "org/repo-42".to_string()));
+        u.by_id
+            .insert(42, ([1.2e6, 0.0, 0.0], "org/repo-42".to_string()));
         let code = NodeCode { depth: 3, code: 42 };
         u.tiles.insert(
             code,
@@ -1121,10 +1230,134 @@ mod tests {
         // (le picking retombe alors sur le repo — pas d'invention).
         assert!(u.galaxy_of_star(999).is_none());
         u.tiles.get_mut(&code).unwrap().slot = None;
-        assert!(u.galaxy_of_star(42).is_none(), "tuile non rendue : pas de résolution");
+        assert!(
+            u.galaxy_of_star(42).is_none(),
+            "tuile non rendue : pas de résolution"
+        );
         u.tiles.get_mut(&code).unwrap().slot = Some(0);
         u.galaxies.clear();
-        assert!(u.galaxy_of_star(42).is_none(), "galaxie inconnue : pas de résolution");
+        assert!(
+            u.galaxy_of_star(42).is_none(),
+            "galaxie inconnue : pas de résolution"
+        );
+    }
+
+    #[test]
+    fn picking_global_ignore_les_repos_puis_les_active_dans_la_galaxie() {
+        use bytemuck::Zeroable;
+        use gu_data_model::GalaxyShape;
+        let mut u = cu();
+        u.galaxies.push(GalaxyInfo {
+            id: 7,
+            label: "Intelligence artificielle".into(),
+            keywords: vec![],
+            color: [120, 180, 255],
+            centroid: [0.0, 0.0, -100.0],
+            radius: 24.0,
+            count: 1,
+            shape: GalaxyShape::Spiral,
+            activity: 0.8,
+            basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        });
+        let code = NodeCode { depth: 3, code: 17 };
+        u.by_id.insert(42, ([0.0, 0.0, -100.0], "org/repo".into()));
+        u.tiles.insert(
+            code,
+            Tile {
+                code,
+                anchor: [0.0, 0.0, -100.0],
+                stars: vec![WireStar {
+                    id: 42,
+                    pos: [0.0; 3],
+                    size: 8.0,
+                    color: 0xffffffff,
+                    pulse: 0.0,
+                    intensity: 1.0,
+                    lang: 1,
+                    stars_log: 100,
+                    community: 7,
+                    flags: 0,
+                    _pad: [0; 5],
+                }],
+                names: vec!["org/repo".into()],
+                aggs: vec![],
+                links: vec![],
+                slot: Some(0),
+                self_agg: WireAgg::zeroed(),
+            },
+        );
+        let projection = glam::camera::rh::proj::directx::perspective(0.9, 4.0 / 3.0, 0.05, 1.0e8);
+        let view = glam::camera::rh::view::look_at_mat4(
+            glam::Vec3::ZERO,
+            glam::Vec3::NEG_Z,
+            glam::Vec3::Y,
+        );
+        let vp = projection * view;
+        let global = u
+            .pick_screen(
+                400.0,
+                300.0,
+                DVec3::ZERO,
+                vp,
+                800.0,
+                600.0,
+                621.0,
+                1.0,
+                None,
+                0.0,
+                &[],
+                0.0,
+            )
+            .expect("galaxie globale cliquable");
+        assert_eq!(global.kind, 1, "le repo sous le curseur doit être ignoré");
+        assert_eq!(global.id, 7);
+
+        let focused = u
+            .pick_screen(
+                400.0,
+                300.0,
+                DVec3::ZERO,
+                vp,
+                800.0,
+                600.0,
+                621.0,
+                1.0,
+                Some(crate::FocusGalaxy {
+                    community: 7,
+                    center: [0.0, 0.0, -100.0],
+                    radius: 24.0,
+                }),
+                0.0,
+                &[],
+                0.0,
+            )
+            .expect("repo cliquable dans sa galaxie");
+        assert_eq!(focused.kind, 0);
+        assert_eq!(focused.id, 42);
+    }
+
+    #[test]
+    fn rotation_cpu_conserve_le_plan_et_suit_le_shader() {
+        use gu_data_model::GalaxyShape;
+        let mut u = cu();
+        u.galaxies.push(GalaxyInfo {
+            id: 0,
+            label: "Test".into(),
+            keywords: vec![],
+            color: [120, 180, 255],
+            centroid: [10.0, 20.0, 30.0],
+            radius: 100.0,
+            count: 1,
+            shape: GalaxyShape::Spiral,
+            activity: 1.0,
+            basis: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        });
+        let speed = 0.035_f32;
+        let quarter_turn = std::f32::consts::FRAC_PI_2 / speed;
+        let p = u.rotated_world([12.0, 20.0, 31.5], 0, quarter_turn);
+        assert!((p[0] - 10.0).abs() < 1e-5);
+        assert!((p[1] - 22.0).abs() < 1e-5);
+        assert!((p[2] - 31.5).abs() < 1e-5);
     }
 
     #[test]
@@ -1160,7 +1393,10 @@ mod tests {
     #[test]
     fn vide_confirme_nest_plus_jamais_demande() {
         let mut u = cu();
-        let code = NodeCode { depth: 4, code: 100 };
+        let code = NodeCode {
+            depth: 4,
+            code: 100,
+        };
         u.emit_request(code);
         u.on_region_result(4, 100, false, true); // 404 : vide confirmé
         assert!(u.confirmed_empty.contains(&code));
@@ -1177,7 +1413,9 @@ mod tests {
             u.emit_request(code);
             u.on_region_result(1, 3, false, false); // échec réseau signalé
             // attend timeout + backoff pour la suivante
-            u.tick_streaming(TilePending::TIMEOUT_S + TilePending::backoff_s(TilePending::MAX_ATTEMPTS) + 0.1);
+            u.tick_streaming(
+                TilePending::TIMEOUT_S + TilePending::backoff_s(TilePending::MAX_ATTEMPTS) + 0.1,
+            );
         }
         u.tick_streaming(1.0);
         assert!(!u.tile_requestable(code), "morte après MAX_ATTEMPTS");
@@ -1201,7 +1439,11 @@ mod tests {
                 emissions += 1;
             }
         }
-        assert_eq!(emissions, TilePending::MAX_ATTEMPTS, "toutes les tentatives émises");
+        assert_eq!(
+            emissions,
+            TilePending::MAX_ATTEMPTS,
+            "toutes les tentatives émises"
+        );
         let p = u.pending.get(&code).expect("entrée morte conservée");
         assert!(p.permanent, "morte après épuisement");
         assert!(
@@ -1211,14 +1453,20 @@ mod tests {
         // auto-guérison : après FORGET_DEAD_S l'entrée morte est purgée —
         // une re-visite repart de zéro
         u.tick_streaming(TilePending::FORGET_DEAD_S + 2.0);
-        assert!(u.pending.get(&code).is_none(), "entrée morte purgée à terme");
+        assert!(
+            u.pending.get(&code).is_none(),
+            "entrée morte purgée à terme"
+        );
         assert!(u.tile_requestable(code), "redemandable après guérison");
     }
 
     #[test]
     fn reset_streaming_reactive_les_terminales() {
         let mut u = cu();
-        let code = NodeCode { depth: 4, code: 100 };
+        let code = NodeCode {
+            depth: 4,
+            code: 100,
+        };
         u.on_region_result(4, 100, false, true);
         assert!(!u.tile_requestable(code));
         u.reset_streaming(); // nouvelle version du layout
@@ -1261,7 +1509,10 @@ mod tests {
         assert_eq!(u.tiles.len(), 4, "bornée à la limite");
         // les 4 plus récentes (i = 4..7) survivent
         for i in 4..8u64 {
-            assert!(u.tiles.contains_key(&NodeCode { depth: 2, code: i }), "tuile {i} gardée");
+            assert!(
+                u.tiles.contains_key(&NodeCode { depth: 2, code: i }),
+                "tuile {i} gardée"
+            );
         }
         // étoile id 0 vitait dans les tuiles 0 et 2... retire les deux et
         // reste vivante dans la tuile 4 (refcount 2 → 1) : by_id conservé

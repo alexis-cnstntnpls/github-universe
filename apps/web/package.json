@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "build:wasm": "wasm-pack build ../../crates/wasm-app --target web --out-dir ../../apps/web/public/pkg --release",
+    "build:all": "npm run build:wasm && npm run build",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview"
   },

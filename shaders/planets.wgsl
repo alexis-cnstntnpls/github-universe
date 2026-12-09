@@ -39,7 +39,8 @@ struct Sys {
     right: vec4<f32>,   // base caméra en repère monde (right = quat*X)
     up: vec4<f32>,      // up = quat*Y
     fwd: vec4<f32>,     // fwd = quat*(-Z) (regard vers la scène)
-    params: vec4<f32>,  // x = fondu d'apparition, y = nb planètes, z/w inutilisés
+    params: vec4<f32>,  // x = fondu, y = nb relations, z = activité, w = pulsation
+    host: vec4<f32>,    // rgb = couleur de langage du repo, w = seed stable
 };
 
 @group(1) @binding(0) var<uniform> SYS: Sys;
@@ -83,7 +84,31 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0),
     );
     let c = corners[vi];
-    let p = planets[ii];
+    // L'étoile hôte est une instance locale dédiée. Elle reste au centre du
+    // système même si l'étoile de la carte galactique continue son orbite.
+    if (ii == 0u) {
+        let pos = SYS.center.xyz;
+        let clip = G.view_proj * vec4<f32>(pos, 1.0);
+        let size_px = clamp(
+            SYS.center.w * G.star_scale * G.proj_scale / max(clip.w, 0.05) * 0.72,
+            4.0,
+            min(G.resolution.y * 0.10, 36.0),
+        );
+        let ndc = c * (size_px / G.resolution) * 2.0 * clip.w;
+        var host: VOut;
+        host.clip = vec4<f32>(clip.xy + ndc, clip.zw);
+        host.billy = c;
+        host.color = SYS.host.rgb;
+        host.ppos = pos;
+        host.pmisc = vec4<f32>(-1.0, SYS.params.x, SYS.host.w, SYS.center.w);
+        host.axis = vec3<f32>(0.0, 1.0, 0.0);
+        if (clip.w <= 0.05) {
+            host.clip = vec4<f32>(4.0e9, 4.0e9, 0.5, 1.0);
+        }
+        return host;
+    }
+
+    let p = planets[ii - 1u];
 
     let ang = p.v.w + p.misc.x * G.time;
     let off = (p.u.xyz * cos(ang) + p.v.xyz * sin(ang)) * p.u.w;
@@ -172,6 +197,27 @@ fn fs(in: VOut) -> FragOut {
     // Normale de l'hémisphère visible : SYS.fwd pointe vers l'intérieur de la
     // scène (-Z_vue), donc la face tournée vers l'observateur (+Z_vue) est -SYS.fwd.
     let n = normalize(bl.x * SYS.right.xyz + bl.y * SYS.up.xyz - z * SYS.fwd.xyz);
+
+    if (in.pmisc.x < 0.0) {
+        let seed = in.pmisc.z;
+        let sample_p = n * 8.5 + vec3<f32>(G.time * 0.028, seed * 11.7 + 1.3, seed * 5.9 - 2.4);
+        let granulation = gu_fbm(sample_p, 3u);
+        let cells = smoothstep(0.38, 0.78, granulation);
+        let limb = pow(z, 0.38);
+        let repo_color = max(in.color, vec3<f32>(0.055));
+        let hot = mix(repo_color * 0.48, mix(repo_color, vec3<f32>(1.0), 0.58), 0.28 + cells * 0.55);
+        let activity = clamp(SYS.params.z, 0.0, 1.5);
+        let pulse = 0.96 + 0.04 * sin(G.time * (0.45 + SYS.params.w * 0.3) + seed * 37.0);
+        let surface = hot * (0.58 + 0.42 * limb) * (0.88 + activity * 0.18) * pulse
+                    + repo_color * (1.0 - z) * 0.12;
+        let edge = 1.0 - smoothstep(0.965, 1.0, sqrt(r2));
+        let surf_pos = in.ppos + n * in.pmisc.w;
+        let surf_clip = G.view_proj * vec4<f32>(surf_pos, 1.0);
+        var host: FragOut;
+        host.color = vec4<f32>(surface * in.pmisc.y, edge * in.pmisc.y);
+        host.depth = clamp(surf_clip.z / max(surf_clip.w, 1e-4), 0.0, 0.999999);
+        return host;
+    }
 
     // Occlusion par le cœur stellaire hôte
     let d_frag = max(length(in.ppos) - z * in.pmisc.w, 1e-3);

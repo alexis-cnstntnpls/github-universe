@@ -5,3 +5,6 @@
 *.log
 .env
 .DS_Store
+deploy/oracle/.env
+.env.*
+!deploy/**/env.example

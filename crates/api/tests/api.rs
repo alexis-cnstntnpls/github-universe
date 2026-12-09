@@ -14,8 +14,8 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use gu_api::{router, AppState};
-use gu_data_model::wire::{RegionTile, HEADER_SIZE};
+use gu_api::{AppState, router};
+use gu_data_model::wire::{HEADER_SIZE, RegionTile};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt; // oneshot
 
@@ -23,13 +23,17 @@ use tower::ServiceExt; // oneshot
 static DB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn test_pool() -> sqlx::PgPool {
-    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL requis pour les tests d'intégration");
+    let url =
+        std::env::var("DATABASE_URL").expect("DATABASE_URL requis pour les tests d'intégration");
     let pool = PgPoolOptions::new()
         .max_connections(2)
         .connect(&url)
         .await
         .expect("connexion à la base de test");
-    sqlx::migrate!("../../migrations").run(&pool).await.expect("migrations");
+    sqlx::migrate!("../../migrations")
+        .run(&pool)
+        .await
+        .expect("migrations");
     pool
 }
 
@@ -87,14 +91,20 @@ async fn seed(pool: &sqlx::PgPool) {
         r#"INSERT INTO nodes (code, depth, anchor, half_size, count, centroid, color, activity)
            VALUES (0, 0, ARRAY[0.0::double precision,0.0,0.0], 2000000.0, 2,
                    ARRAY[0.0::double precision,1250.0,250.0], 0x8888ff, 0.7)"#,
-    ).execute(pool).await.unwrap();
+    )
+    .execute(pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO repo_events_hourly (repo_id, hour, stars, pushes, forks, prs, issues, releases)
          VALUES (145868156, '2026-11-24 00:00:00+00'::timestamptz, 120, 30, 2, 5, 8, 1)",
     ).execute(pool).await.unwrap();
     sqlx::query(
         "INSERT INTO relations (a, b, kind, weight) VALUES (145868156, 14367737, 'similar', 0.42)",
-    ).execute(pool).await.unwrap();
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn get(app: axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
@@ -103,7 +113,10 @@ async fn get(app: axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
         .await
         .unwrap();
     let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
     (status, bytes)
 }
 
@@ -112,7 +125,10 @@ async fn api_meta_stats_galaxies() {
     let _g = DB_LOCK.lock().await;
     let pool = test_pool().await;
     seed(&pool).await;
-    let app = router(AppState { pool: pool.clone(), token: None });
+    let app = router(AppState {
+        pool: pool.clone(),
+        token: None,
+    });
 
     let (st, body) = get(app.clone(), "/api/meta").await;
     assert_eq!(st, StatusCode::OK);
@@ -150,14 +166,20 @@ async fn api_region_binary_gur1() {
     let _g = DB_LOCK.lock().await;
     let pool = test_pool().await;
     seed(&pool).await;
-    let app = router(AppState { pool: pool.clone(), token: None });
+    let app = router(AppState {
+        pool: pool.clone(),
+        token: None,
+    });
 
     // Nœud racine connu : tuile binaire GUR1 valide.
     let (st, body) = get(app.clone(), "/api/region?depth=0&code=0").await;
     assert_eq!(st, StatusCode::OK);
     let tile = RegionTile::decode(&body).expect("décodage GUR1");
     assert_eq!(tile.depth, 0);
-    assert!(tile.stars.len() + tile.aggs.len() >= 1, "au moins un objet à la racine");
+    assert!(
+        tile.stars.len() + tile.aggs.len() >= 1,
+        "au moins un objet à la racine"
+    );
     // Toutes les étoiles ont une position finie et un id GitHub valide.
     for s in &tile.stars {
         assert!(s.id > 0);
@@ -177,7 +199,10 @@ async fn api_repo_detail_and_search() {
     let _g = DB_LOCK.lock().await;
     let pool = test_pool().await;
     seed(&pool).await;
-    let app = router(AppState { pool: pool.clone(), token: None });
+    let app = router(AppState {
+        pool: pool.clone(),
+        token: None,
+    });
 
     let (st, body) = get(app.clone(), "/api/repo/145868156").await;
     assert_eq!(st, StatusCode::OK);
@@ -200,6 +225,9 @@ async fn api_repo_detail_and_search() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let hits = v["hits"].as_array().unwrap();
     assert!(!hits.is_empty());
-    assert_eq!(hits[0]["name"], "facebook/react", "le plus populaire d'abord");
+    assert_eq!(
+        hits[0]["name"], "facebook/react",
+        "le plus populaire d'abord"
+    );
     assert!(hits[0]["score"].as_f64().unwrap() > 0.0);
 }

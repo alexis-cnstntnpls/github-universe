@@ -2,13 +2,13 @@
 //! clustering/positionnement (gu-universe) → persistance PostgreSQL (positions
 //! stables, nœuds d'octree, relations).
 
-use crate::gharchive::{fetch_hour, hours_between, HourFetch, RepoHourly};
+use crate::gharchive::{HourFetch, RepoHourly, fetch_hour, hours_between};
 use crate::rest::{GitHubClient, SearchHitRaw};
 use crate::{activity_score, growth_score};
 use anyhow::{Context, Result};
-use gu_data_model::{language_color, StarFlags};
+use gu_data_model::{StarFlags, language_color};
 use gu_spatial::{Octree, OctreeNode};
-use gu_universe::{build_feature_space, layout_graph, RepoFeatures};
+use gu_universe::{RepoFeatures, build_feature_space, layout_graph};
 use sqlx::{PgPool, QueryBuilder, Row};
 use std::collections::HashMap;
 
@@ -39,7 +39,10 @@ pub enum HourStatus {
 /// Accès test au statut d'une heure (tests d'intégration idempotence).
 /// Statut d'une heure GH Archive déjà en base (tests d'intégration).
 #[cfg(feature = "integration")]
-pub async fn hour_status_for_test(pool: &PgPool, hour: chrono::DateTime<chrono::Utc>) -> Option<HourStatus> {
+pub async fn hour_status_for_test(
+    pool: &PgPool,
+    hour: chrono::DateTime<chrono::Utc>,
+) -> Option<HourStatus> {
     let row = sqlx::query("SELECT status FROM ingest_hours WHERE hour = $1")
         .bind(hour)
         .fetch_optional(pool)
@@ -94,7 +97,7 @@ async fn set_hour_status(
     .bind(hour)
     .bind(label)
     .bind(repos as i32)
-    .bind(events as i64)
+    .bind(events)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -108,7 +111,11 @@ const BATCH: usize = 500;
 /// IDEMPOTENT : une heure au statut `complete` est sautée ; réimporter une
 /// heure non complête REMPLACE ses agrégats (jamais d'addition). Réexécuter
 /// un import identique ne change donc JAMAIS les totaux.
-pub async fn run_gharchive(pool: &PgPool, from: chrono::NaiveDate, to: chrono::NaiveDate) -> Result<IngestStats> {
+pub async fn run_gharchive(
+    pool: &PgPool,
+    from: chrono::NaiveDate,
+    to: chrono::NaiveDate,
+) -> Result<IngestStats> {
     run_gharchive_with_repair(pool, from, to, false).await
 }
 
@@ -118,8 +125,17 @@ pub async fn run_gharchive_with_repair(
     to: chrono::NaiveDate,
     repair: bool,
 ) -> Result<IngestStats> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)).build()?;
-    let mut stats = IngestStats { hours: 0, skipped: 0, unavailable: 0, errors: 0, events: 0, repos_touched: 0 };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
+    let mut stats = IngestStats {
+        hours: 0,
+        skipped: 0,
+        unavailable: 0,
+        errors: 0,
+        events: 0,
+        repos_touched: 0,
+    };
     for (y, m, d, h) in hours_between(from, to) {
         let date = chrono::NaiveDate::from_ymd_opt(y, m, d).context("date invalide")?;
         let naive = date.and_hms_opt(h, 0, 0).context("heure invalide")?;
@@ -154,13 +170,17 @@ pub async fn run_gharchive_with_repair(
             }
             Err(e) => {
                 stats.errors += 1;
-                tracing::warn!("heure {y}-{m}-{d} {h}h en erreur (retentée au prochain import): {e:#}");
+                tracing::warn!(
+                    "heure {y}-{m}-{d} {h}h en erreur (retentée au prochain import): {e:#}"
+                );
                 // trace l'échec pour le diagnostic MAIS ne bloque pas la suite
-                if let Ok(mut tx) = pool.begin().await {
-                    if set_hour_status(&mut tx, hour, HourStatus::Error, 0, 0).await.is_ok() {
+                if let Ok(mut tx) = pool.begin().await
+                    && set_hour_status(&mut tx, hour, HourStatus::Error, 0, 0)
+                        .await
+                        .is_ok()
+                    {
                         let _ = tx.commit().await;
                     }
-                }
             }
         }
     }
@@ -192,7 +212,8 @@ pub async fn persist_hour(
 
     // 2. upsert des repos en batch — les renommages GitHub propagent
     //    name_with_owner, owner, name et l'URL
-    let entries: Vec<(&u64, &String, &crate::gharchive::HourlyEvents)> = agg.iter().map(|(id, r)| (id, &r.name, &r.events)).collect();
+    let entries: Vec<(&u64, &String, &crate::gharchive::HourlyEvents)> =
+        agg.iter().map(|(id, r)| (id, &r.name, &r.events)).collect();
     for chunk in entries.chunks(BATCH) {
         if chunk.is_empty() {
             continue;
@@ -218,9 +239,7 @@ pub async fn persist_hour(
             qb.push(", now())");
         }
         qb.push(" ON CONFLICT (id) DO UPDATE SET name_with_owner = EXCLUDED.name_with_owner, owner = EXCLUDED.owner, name = EXCLUDED.name, html_url = EXCLUDED.html_url, fetched_at = now()");
-        qb.build()
-            .execute(&mut *tx)
-            .await?;
+        qb.build().execute(&mut *tx).await?;
     }
 
     // 3. agrégats horaires en batch (lignes purgées à l'étape 1 : insert sec)
@@ -239,15 +258,15 @@ pub async fn persist_hour(
             qb.push_bind(**id as i64);
             qb.push(", ");
             qb.push_bind(hour);
-            for v in [e.stars, e.pushes, e.commits, e.forks, e.prs, e.issues, e.releases] {
+            for v in [
+                e.stars, e.pushes, e.commits, e.forks, e.prs, e.issues, e.releases,
+            ] {
                 qb.push(", ");
                 qb.push_bind(v as i32);
             }
             qb.push(")");
         }
-        qb.build()
-            .execute(&mut *tx)
-            .await?;
+        qb.build().execute(&mut *tx).await?;
     }
 
     // 4. l'heure est complète
@@ -272,21 +291,53 @@ pub async fn run_score(pool: &PgPool) -> Result<u64> {
     let Some(last_hour) = last_hour else {
         return Ok(0); // aucune heure archivée : rien à scorer
     };
+    let mut tx = pool.begin().await?;
+    // Remise à zéro ciblée avant l'agrégat : les repos sortis de la fenêtre
+    // de 30 jours ne doivent pas conserver une ancienne tendance.
+    sqlx::query(
+        r#"UPDATE repos SET stars_gained_24h=0, stars_gained_7d=0,
+             stars_gained_30d=0, pushes_24h=0, activity_score=0
+           WHERE COALESCE(stars_gained_24h,0) <> 0
+              OR COALESCE(stars_gained_7d,0) <> 0
+              OR COALESCE(stars_gained_30d,0) <> 0
+              OR COALESCE(pushes_24h,0) <> 0
+              OR COALESCE(activity_score,0) <> 0"#,
+    )
+    .execute(&mut *tx)
+    .await?;
+    // Un seul parcours des événements remplace six sous-requêtes corrélées
+    // pour chacun des 200k+ repos.
     let res = sqlx::query(
-        r#"UPDATE repos r SET
-             stars_gained_24h = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '24 hours'), 0),
-             stars_gained_7d  = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '7 days'), 0),
-             stars_gained_30d = COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '30 days'), 0),
-             pushes_24h      = COALESCE((SELECT SUM(e.pushes) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '24 hours'), 0),
-             activity_score  = LEAST(
-                 LN(GREATEST(COALESCE((SELECT SUM(e.stars + e.pushes + e.commits + e.forks + e.prs + e.issues + e.releases) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '24 hours'), 0)
-                    + 3 * GREATEST(COALESCE((SELECT SUM(e.stars) FROM repo_events_hourly e WHERE e.repo_id = r.id AND e.hour > $1 - interval '24 hours'), 0), 0), 1)) / 9.0,
-                 1.0)
-           WHERE EXISTS (SELECT 1 FROM repo_events_hourly e WHERE e.repo_id = r.id)"#,
+        r#"WITH agg AS (
+             SELECT repo_id,
+               COALESCE(SUM(stars) FILTER (WHERE hour > $1 - interval '24 hours'),0)::int AS s24,
+               COALESCE(SUM(stars) FILTER (WHERE hour > $1 - interval '7 days'),0)::int AS s7,
+               COALESCE(SUM(stars),0)::int AS s30,
+               COALESCE(SUM(pushes) FILTER (WHERE hour > $1 - interval '24 hours'),0)::int AS p24,
+               COALESCE(SUM(stars+pushes+commits+forks+prs+issues+releases)
+                 FILTER (WHERE hour > $1 - interval '24 hours'),0)::bigint AS e24
+             FROM repo_events_hourly
+             WHERE hour > $1 - interval '30 days'
+             GROUP BY repo_id
+           )
+           UPDATE repos r SET
+             stars_gained_24h = agg.s24,
+             stars_gained_7d = agg.s7,
+             stars_gained_30d = agg.s30,
+             pushes_24h = agg.p24,
+             activity_score = LEAST(LN(GREATEST(agg.e24 + 3 * GREATEST(agg.s24,0), 1)) / 9.0, 1.0)
+           FROM agg WHERE r.id = agg.repo_id
+             -- n'écrit que les lignes qui changent (évite ~280k réécritures/WAL par cycle)
+             AND (r.stars_gained_24h, r.stars_gained_7d, r.stars_gained_30d, r.pushes_24h,
+                  r.activity_score)
+                 IS DISTINCT FROM
+                 (agg.s24, agg.s7, agg.s30, agg.p24,
+                  LEAST(LN(GREATEST(agg.e24 + 3 * GREATEST(agg.s24,0), 1)) / 9.0, 1.0))"#,
     )
     .bind(last_hour)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(res.rows_affected())
 }
 
@@ -371,7 +422,11 @@ fn encode_qualifier_token(s: &str) -> String {
 fn build_search_queue(langs: &[String], updated_days: u32) -> Vec<QuerySlot> {
     let mut out: Vec<QuerySlot> = Vec::new();
     for (bucket, label) in STAR_BUCKETS {
-        out.push(QuerySlot { label: (*label).into(), query: (*bucket).into(), sort: "stars" });
+        out.push(QuerySlot {
+            label: (*label).into(),
+            query: (*bucket).into(),
+            sort: "stars",
+        });
     }
     let pushed = (updated_days > 0).then(|| {
         let d = (chrono::Utc::now() - chrono::Duration::days(updated_days as i64)).date_naive();
@@ -382,7 +437,11 @@ fn build_search_queue(langs: &[String], updated_days: u32) -> Vec<QuerySlot> {
             Some(p) => format!("{bucket}+{p}"),
             None => (*bucket).into(),
         };
-        out.push(QuerySlot { label: format!("{label}/récent"), query: q, sort: "updated" });
+        out.push(QuerySlot {
+            label: format!("{label}/récent"),
+            query: q,
+            sort: "updated",
+        });
     }
     for l in langs {
         let enc = encode_qualifier_token(&l.to_lowercase());
@@ -397,7 +456,11 @@ fn build_search_queue(langs: &[String], updated_days: u32) -> Vec<QuerySlot> {
     out
 }
 
-pub async fn run_enrich(pool: &PgPool, opts: &EnrichOptions, token: Option<String>) -> Result<EnrichReport> {
+pub async fn run_enrich(
+    pool: &PgPool,
+    opts: &EnrichOptions,
+    token: Option<String>,
+) -> Result<EnrichReport> {
     let mut client = GitHubClient::new(token)?;
     let mut report = EnrichReport::default();
     let mut by_bucket: HashMap<String, usize> = HashMap::new();
@@ -408,7 +471,11 @@ pub async fn run_enrich(pool: &PgPool, opts: &EnrichOptions, token: Option<Strin
             .fetch_all(pool)
             .await?;
     let queue = build_search_queue(&langs, opts.updated_within_days);
-    tracing::info!("enrich: {} requêtes planifiées (langues: {:?})", queue.len(), langs);
+    tracing::info!(
+        "enrich: {} requêtes planifiées (langues: {:?})",
+        queue.len(),
+        langs
+    );
 
     'queries: for slot in &queue {
         if report.search_calls >= opts.max_search_calls {
@@ -420,13 +487,18 @@ pub async fn run_enrich(pool: &PgPool, opts: &EnrichOptions, token: Option<Strin
         let mut page = 1u32;
         let mut seen = 0usize;
         loop {
-            if report.search_calls >= opts.max_search_calls || (opts.target > 0 && report.new_repos >= opts.target) {
+            if report.search_calls >= opts.max_search_calls
+                || (opts.target > 0 && report.new_repos >= opts.target)
+            {
                 break 'queries;
             }
             if page > 10 {
                 break; // limite API search : 1000 résultats par requête
             }
-            let res = match client.search_repositories(&slot.query, slot.sort, "desc", 100, page).await {
+            let res = match client
+                .search_repositories(&slot.query, slot.sort, "desc", 100, page)
+                .await
+            {
                 Ok(r) => r,
                 Err(e) => {
                     report.errors += 1;
@@ -438,7 +510,9 @@ pub async fn run_enrich(pool: &PgPool, opts: &EnrichOptions, token: Option<Strin
                     // Toute erreur rate-limit qui REMONTE est persistante : les
                     // 403/429 transitoires sont retryés dans search_repositories.
                     if msg.contains("rate limit") {
-                        tracing::warn!("abandon du run d'enrichissement : reprendre plus tard ou avec un jeton GITHUB_TOKEN");
+                        tracing::warn!(
+                            "abandon du run d'enrichissement : reprendre plus tard ou avec un jeton GITHUB_TOKEN"
+                        );
                         report.by_bucket = final_buckets(&mut by_bucket);
                         run_score(pool).await?;
                         return Ok(report);
@@ -503,26 +577,28 @@ pub async fn run_enrich(pool: &PgPool, opts: &EnrichOptions, token: Option<Strin
         .bind(opts.readme_budget as i64)
         .fetch_all(pool)
         .await?;
-        tracing::info!("enrich: {} README à essayer (budget {})", rows.len(), opts.readme_budget);
+        tracing::info!(
+            "enrich: {} README à essayer (budget {})",
+            rows.len(),
+            opts.readme_budget
+        );
         for (id, name) in rows {
-            match client.fetch_readme_excerpt(&name, 4000).await {
-                Some(excerpt) => {
-                    sqlx::query("UPDATE repos SET readme_excerpt = $2 WHERE id = $1")
-                        .bind(id)
-                        .bind(&excerpt)
-                        .execute(pool)
-                        .await?;
-                    report.readme_fetched += 1;
-                }
-                None => {}
+            if let Some(excerpt) = client.fetch_readme_excerpt(&name, 4000).await {
+                sqlx::query("UPDATE repos SET readme_excerpt = $2 WHERE id = $1")
+                    .bind(id)
+                    .bind(&excerpt)
+                    .execute(pool)
+                    .await?;
+                report.readme_fetched += 1;
             }
         }
     }
 
     // table des langages rencontrés
-    let langs: Vec<(String,)> = sqlx::query_as("SELECT DISTINCT language FROM repos WHERE language IS NOT NULL")
-        .fetch_all(pool)
-        .await?;
+    let langs: Vec<(String,)> =
+        sqlx::query_as("SELECT DISTINCT language FROM repos WHERE language IS NOT NULL")
+            .fetch_all(pool)
+            .await?;
     for (name,) in langs {
         let id = lang_id(&name);
         let c = language_color(&name);
@@ -556,9 +632,14 @@ fn final_buckets(by_bucket: &mut HashMap<String, usize>) -> Vec<(String, usize)>
 pub async fn upsert_search_hit(pool: &PgPool, h: &SearchHitRaw) -> Result<()> {
     let topics = serde_json::to_value(&h.topics)?;
     let parse_ts = |s: &Option<String>| -> Option<chrono::DateTime<chrono::Utc>> {
-        s.as_deref().and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok()).map(|d| d.with_timezone(&chrono::Utc))
+        s.as_deref()
+            .and_then(|x| chrono::DateTime::parse_from_rfc3339(x).ok())
+            .map(|d| d.with_timezone(&chrono::Utc))
     };
-    let (owner, name) = h.full_name.split_once('/').unwrap_or((h.full_name.as_str(), ""));
+    let (owner, name) = h
+        .full_name
+        .split_once('/')
+        .unwrap_or((h.full_name.as_str(), ""));
     sqlx::query(
         r#"INSERT INTO repos (id, name_with_owner, owner, name, description, language, topics, stars, forks,
                              open_issues, watchers, created_at, last_push_at, gh_updated_at, homepage,
@@ -600,67 +681,13 @@ pub fn lang_id(name: &str) -> i32 {
     gu_data_model::language_id(name) as i32
 }
 
-async fn upsert_repo_meta(pool: &PgPool, m: &crate::rest::RepoMeta, readme: Option<String>) -> Result<()> {
-    let topics = serde_json::to_value(&m.topics)?;
-    let c = m.language.as_deref().map(language_color).unwrap_or([0x8a, 0x8f, 0x98]);
-    let _ = c;
-    sqlx::query(
-        r#"INSERT INTO repos (id, name_with_owner, owner, name, description, language, topics, stars, forks,
-                               open_issues, watchers, size_kb, created_at, last_push_at, gh_updated_at, homepage,
-                               license, html_url, owner_avatar, readme_excerpt, enriched, fetched_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20, TRUE, now())
-           ON CONFLICT (id) DO UPDATE SET
-             name_with_owner = EXCLUDED.name_with_owner, description = EXCLUDED.description,
-             language = EXCLUDED.language, topics = EXCLUDED.topics, stars = EXCLUDED.stars,
-             forks = EXCLUDED.forks, open_issues = EXCLUDED.open_issues, watchers = EXCLUDED.watchers,
-             size_kb = EXCLUDED.size_kb, created_at = EXCLUDED.created_at, last_push_at = EXCLUDED.last_push_at,
-             gh_updated_at = EXCLUDED.gh_updated_at, homepage = EXCLUDED.homepage, license = EXCLUDED.license,
-             html_url = EXCLUDED.html_url, owner_avatar = EXCLUDED.owner_avatar,
-             readme_excerpt = COALESCE(EXCLUDED.readme_excerpt, repos.readme_excerpt),
-             enriched = TRUE, fetched_at = now()"#,
-    )
-    .bind(m.id as i64)
-    .bind(&m.full_name)
-    .bind(&m.owner_login)
-    .bind(&m.name)
-    .bind(&m.description)
-    .bind(&m.language)
-    .bind(&topics)
-    .bind(m.stars as i64)
-    .bind(m.forks as i32)
-    .bind(m.open_issues as i32)
-    .bind(m.watchers as i32)
-    .bind(m.size_kb as i32)
-    .bind(m.created_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc)))
-    .bind(m.pushed_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc)))
-    .bind(m.updated_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&chrono::Utc)))
-    .bind(&m.homepage)
-    .bind(&m.license)
-    .bind(&m.html_url)
-    .bind(&m.owner_avatar)
-    .bind(&readme)
-    .execute(pool)
-    .await?;
-    // relation fork_of si le repo est un fork
-    if m.is_fork {
-        if let Some(parent) = &m.parent_full_name {
-            if let Some(parent_id) = lookup_id_by_name(pool, parent).await? {
-                sqlx::query("INSERT INTO relations (a, b, kind, weight) VALUES ($1,$2,'fork_of',1.0) ON CONFLICT (a,b) DO NOTHING")
-                    .bind(m.id as i64)
-                    .bind(parent_id as i64)
-                    .execute(pool)
-                    .await?;
-            }
-        }
-    }
-    Ok(())
-}
-
 pub async fn lookup_id_by_name(pool: &PgPool, name: &str) -> Result<Option<u64>> {
-    let rows = sqlx::query("SELECT id FROM repos WHERE name_with_owner = $1 ORDER BY fetched_at DESC LIMIT 1")
-        .bind(name)
-        .fetch_all(pool)
-        .await?;
+    let rows = sqlx::query(
+        "SELECT id FROM repos WHERE name_with_owner = $1 ORDER BY fetched_at DESC LIMIT 1",
+    )
+    .bind(name)
+    .fetch_all(pool)
+    .await?;
     Ok(rows.first().map(|r| r.get::<i64, _>(0) as u64))
 }
 
@@ -685,15 +712,13 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         stars: i32,
         forks: i32,
         open_issues: i32,
-        activity_score: Option<f64>,
         stars_gained_24h: Option<i32>,
         stars_gained_7d: Option<i32>,
-        stars_gained_30d: Option<i32>,
         pushes_24h: Option<i32>,
     }
     let rows = sqlx::query_as::<_, Row_>(
         r#"SELECT id, name_with_owner, description, readme_excerpt, language, topics, stars, forks, open_issues,
-                  activity_score, stars_gained_24h, stars_gained_7d, stars_gained_30d, pushes_24h
+                  stars_gained_24h, stars_gained_7d, pushes_24h
            FROM repos WHERE stars > 0 ORDER BY stars DESC"#,
     )
     .fetch_all(pool)
@@ -706,7 +731,8 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
             r.readme_excerpt.as_deref(),
             &topics,
         );
-        let events_24h = (r.pushes_24h.unwrap_or(0) as i64 + r.stars_gained_24h.unwrap_or(0) as i64) as u64;
+        let events_24h =
+            (r.pushes_24h.unwrap_or(0) as i64 + r.stars_gained_24h.unwrap_or(0) as i64) as u64;
         features.push(RepoFeatures {
             id: r.id as u64,
             name: r.name_with_owner.clone(),
@@ -744,16 +770,17 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
     //     sa position FRAÎCHEMENT calculée par le layout (repositionnement
     //     légitime) ;
     //   - un nouveau repo (pos IS NULL) : sa position calculée.
-    let old_comm_centers: HashMap<i32, [f64; 3]> = sqlx::query("SELECT id, center FROM communities")
-        .fetch_all(pool)
-        .await?
-        .iter()
-        .filter_map(|r| {
-            let id: i32 = r.get("id");
-            let c: Vec<f64> = r.try_get("center").ok()?;
-            (c.len() == 3).then_some((id, [c[0], c[1], c[2]]))
-        })
-        .collect();
+    let old_comm_centers: HashMap<i32, [f64; 3]> =
+        sqlx::query("SELECT id, center FROM communities")
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .filter_map(|r| {
+                let id: i32 = r.get("id");
+                let c: Vec<f64> = r.try_get("center").ok()?;
+                (c.len() == 3).then_some((id, [c[0], c[1], c[2]]))
+            })
+            .collect();
     let old_repo: HashMap<u64, (i32, [f64; 3])> =
         sqlx::query("SELECT id, community_id, pos FROM repos WHERE pos IS NOT NULL")
             .fetch_all(pool)
@@ -776,8 +803,8 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         if let Some((old_comm, old_pos)) = old_repo.get(&s.id) {
             // même communauté, ancien centre et nouveau centre connus :
             // translation rigide vers le nouveau centre
-            if *old_comm == s.community as i32 {
-                if let (Some(oc), Some(nc)) =
+            if *old_comm == s.community as i32
+                && let (Some(oc), Some(nc)) =
                     (old_comm_centers.get(old_comm), new_centers.get(old_comm))
                 {
                     s.pos = [
@@ -787,7 +814,6 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
                     ];
                     preserved += 1;
                 }
-            }
             // sinon : la position fraîchement calculée par le layout reste
         }
     }
@@ -798,13 +824,24 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
     // anciennes relations `similar` — JAMAIS `TRUNCATE`, afin de préserver
     // les relations factuelles (`fork_of`) et les identités persistantes.
     sqlx::query("DELETE FROM nodes").execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM relations WHERE kind = 'similar'").execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM relations WHERE kind = 'similar'")
+        .execute(&mut *tx)
+        .await?;
     // Les clusters des communautés qui vont disparaître (id >= N) sont
     // supprimés AVANT les communautés : sinon la FK clusters_community_id
     // bloque le DELETE quand le nouveau layout a moins de galaxies.
-    sqlx::query("DELETE FROM clusters WHERE community_id >= $1").bind(out.galaxies.len() as i32).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM clusters WHERE id >= $1").bind(out.clusters.len() as i32).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM communities WHERE id >= $1").bind(out.galaxies.len() as i32).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM clusters WHERE community_id >= $1")
+        .bind(out.galaxies.len() as i32)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM clusters WHERE id >= $1")
+        .bind(out.clusters.len() as i32)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM communities WHERE id >= $1")
+        .bind(out.galaxies.len() as i32)
+        .execute(&mut *tx)
+        .await?;
     // galaxies
     for g in &out.galaxies {
         let hex = format!("#{:02x}{:02x}{:02x}", g.color[0], g.color[1], g.color[2]);
@@ -820,13 +857,13 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         .bind(&g.label)
         .bind(&g.keywords)
         .bind(hex)
-        .bind(&g.centroid)
+        .bind(g.centroid)
         .bind(g.radius)
         .bind(shape)
         .bind(g.count as i32)
-        .bind(&g.basis[0])
-        .bind(&g.basis[1])
-        .bind(&g.basis[2])
+        .bind(g.basis[0])
+        .bind(g.basis[1])
+        .bind(g.basis[2])
         .execute(&mut *tx)
         .await?;
     }
@@ -839,7 +876,7 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         .bind(c.id as i32)
         .bind(c.galaxy as i32)
         .bind(&c.label)
-        .bind(&c.centroid)
+        .bind(c.centroid)
         .bind(c.radius)
         .bind(c.count as i32)
         .execute(&mut *tx)
@@ -852,7 +889,7 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
             "UPDATE repos SET pos = $2, community_id = $3, cluster_id = $4, size_log = $5, flags = $6 WHERE id = $1",
         )
         .bind(s.id as i64)
-        .bind(&s.pos)
+        .bind(s.pos)
         .bind(s.community as i32)
         .bind(s.cluster as i32)
         .bind(s.visual.size)
@@ -862,7 +899,11 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
     }
     // nœuds de l'octree (positions f64) pour le streaming
     let points: Vec<(u64, [f64; 3])> = out.stars.iter().map(|s| (s.id, s.pos)).collect();
-    let colors: Vec<[u8; 3]> = out.stars.iter().map(|s| [s.visual.color[0], s.visual.color[1], s.visual.color[2]]).collect();
+    let colors: Vec<[u8; 3]> = out
+        .stars
+        .iter()
+        .map(|s| [s.visual.color[0], s.visual.color[1], s.visual.color[2]])
+        .collect();
     let octree = Octree::build(&points, 12, 32);
     let mut nodes = Vec::new();
     collect_nodes(&octree.root, &mut nodes);
@@ -873,10 +914,10 @@ pub async fn run_layout(pool: &PgPool) -> Result<LayoutStats> {
         )
         .bind(n.code.code as i64)
         .bind(n.code.depth as i16)
-        .bind(&n.code.center())
+        .bind(n.code.center())
         .bind(n.code.half_size())
         .bind(n.count as i32)
-        .bind(&[n.centroid.x, n.centroid.y, n.centroid.z])
+        .bind([n.centroid.x, n.centroid.y, n.centroid.z])
         .bind({
             let c = node_color(n, &colors);
             u32::from_le_bytes([
@@ -1018,7 +1059,11 @@ fn node_color(node: &OctreeNode, colors: &[[u8; 3]]) -> [f64; 3] {
 }
 
 /// Recherche à la demande d'un repo non indexé (API) : renvoie son id GitHub.
-pub async fn fetch_on_demand(pool: &PgPool, owner_repo: &str, token: Option<String>) -> Result<Option<SearchHitRaw>> {
+pub async fn fetch_on_demand(
+    pool: &PgPool,
+    owner_repo: &str,
+    token: Option<String>,
+) -> Result<Option<SearchHitRaw>> {
     let mut client = GitHubClient::new(token)?;
     if let Some(hit) = client.lookup_repo(owner_repo).await? {
         // persiste le minimum pour que l'univers puisse le localiser après re-layout
@@ -1046,7 +1091,12 @@ pub async fn fetch_on_demand(pool: &PgPool, owner_repo: &str, token: Option<Stri
 /// - COMET : ≥ 25 événements sur 24 h (activité déferlante réelle) ;
 /// - PULSING : score d'activité > 0.30 ;
 /// - HALO : ≥ 20 000 étoiles (projet majeur).
-pub fn flags_from_metrics(stars: u64, stars_gained_7d: i64, events_24h: u64, activity: f32) -> StarFlags {
+pub fn flags_from_metrics(
+    stars: u64,
+    stars_gained_7d: i64,
+    events_24h: u64,
+    activity: f32,
+) -> StarFlags {
     let mut f = StarFlags::NONE;
     if stars_gained_7d > 20 {
         f = StarFlags(f.bits() | StarFlags::SUPERNOVA.bits());
@@ -1102,28 +1152,48 @@ mod tests {
 
     #[test]
     fn file_de_requetes_diversifiee_et_deterministe() {
-        let langs = vec!["Rust".to_string(), "C++".to_string(), "Objective C".to_string()];
+        let langs = vec![
+            "Rust".to_string(),
+            "C++".to_string(),
+            "Objective C".to_string(),
+        ];
         let q = build_search_queue(&langs, 0);
         // 6 strates × (populaire + récent) + 3 langages × 6 strates
         assert_eq!(q.len(), 6 + 6 + 18);
         // les 12 premiers appels couvrent TOUTES les strates (pop puis récent)
         let labels: Vec<&str> = q[..6].iter().map(|s| s.label.as_str()).collect();
-        assert_eq!(labels, ["1-49", "50-199", "200-999", "1k-5k", "5k-20k", "20k+"]);
+        assert_eq!(
+            labels,
+            ["1-49", "50-199", "200-999", "1k-5k", "5k-20k", "20k+"]
+        );
         assert_eq!(q[6].label, "1-49/récent");
         assert_eq!(q[6].sort, "updated");
         assert_eq!(q[0].sort, "stars");
         // encodage des langages à caractères spéciaux
         assert!(q[12].query.contains("language:rust"), "{}", q[12].query);
         assert!(q[18].query.contains("language:c%2B%2B"), "{}", q[18].query);
-        assert!(q[24].query.contains("language:objective+c"), "{}", q[24].query);
+        assert!(
+            q[24].query.contains("language:objective+c"),
+            "{}",
+            q[24].query
+        );
         // filtre pushed: présent quand demandé, absent sinon
         let with_date = build_search_queue(&[], 30);
-        assert!(with_date[6].query.contains("pushed:%3E"), "{}", with_date[6].query);
+        assert!(
+            with_date[6].query.contains("pushed:%3E"),
+            "{}",
+            with_date[6].query
+        );
         assert!(!q[6].query.contains("pushed:"));
         // déterminisme
         assert_eq!(
-            build_search_queue(&langs, 0).iter().map(|s| (&s.label, &s.query, s.sort)).collect::<Vec<_>>(),
-            q.iter().map(|s| (&s.label, &s.query, s.sort)).collect::<Vec<_>>()
+            build_search_queue(&langs, 0)
+                .iter()
+                .map(|s| (&s.label, &s.query, s.sort))
+                .collect::<Vec<_>>(),
+            q.iter()
+                .map(|s| (&s.label, &s.query, s.sort))
+                .collect::<Vec<_>>()
         );
     }
 

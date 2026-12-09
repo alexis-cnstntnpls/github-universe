@@ -1,0 +1,61 @@
+# GitHub Universe — backend de données sur une VM (Oracle Cloud Always Free).
+# Le frontend est servi par GitHub Pages ; ici : base + API + synchro + HTTPS.
+name: github-universe
+
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gu
+      POSTGRES_DB: github_universe
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?définir POSTGRES_PASSWORD dans .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Aucun port publié : la base n'est joignable que par l'API et la synchro.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gu -d github_universe"]
+      interval: 5s
+      retries: 20
+
+  api:
+    build: { context: ../.., dockerfile: deploy/oracle/Dockerfile }
+    image: github-universe:latest
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy } }
+    environment:
+      DATABASE_URL: postgres://gu:${POSTGRES_PASSWORD}@db:5432/github_universe
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GU_CORS_ORIGINS: ${GU_CORS_ORIGINS:?définir GU_CORS_ORIGINS dans .env}
+      GU_STATIC_DIR: /nonexistent
+    # Exposée uniquement en local : un Caddy (hôte ou service ci-dessous) termine le HTTPS.
+    ports: ["127.0.0.1:${API_PORT:-8090}:8080"]
+
+  sync:
+    image: github-universe:latest
+    restart: unless-stopped
+    depends_on: { db: { condition: service_healthy }, api: { condition: service_started } }
+    environment:
+      DATABASE_URL: postgres://gu:${POSTGRES_PASSWORD}@db:5432/github_universe
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+    command: ["gu-ingest", "sync", "--days", "30", "--max-search", "10", "--every", "3600"]
+
+  # Uniquement si aucun reverse proxy n'existe déjà sur la VM :
+  #   docker compose --profile caddy up -d
+  caddy:
+    image: caddy:2
+    profiles: [caddy]
+    restart: unless-stopped
+    depends_on: [api]
+    ports: ["80:80", "443:443"]
+    environment:
+      API_DOMAIN: ${API_DOMAIN:-localhost}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  pgdata:
+  caddy_data:
+  caddy_config:

@@ -1,5 +1,5 @@
 :root {
-  --bg: #04060d;
+  --bg: #000106;
   --panel: rgba(10, 14, 26, 0.82);
   --border: rgba(120, 150, 220, 0.22);
   --text: #d7e0f4;
@@ -275,17 +275,46 @@ html, body, #root {
 }
 
 .label.galaxy-label {
-  font-size: 12px;
-  letter-spacing: 0.075em;
-  text-transform: uppercase;
-  color: rgba(216, 228, 250, 0.88);
-  text-shadow: 0 1px 4px #000, 0 0 6px #000;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.105em;
+  color: rgba(228, 238, 255, 0.92);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  text-shadow: 0 1px 3px #000, 0 0 8px #000, 0 0 16px rgba(94, 151, 255, 0.22);
   max-width: 340px;
   overflow: hidden;
   text-overflow: ellipsis;
-  padding-left: 14px;
-  border-left: 1px solid rgba(160, 180, 220, 0.35);
+  padding: 8px 10px 8px 24px;
+  border-radius: 0;
   transform: translateY(-50%);
+}
+.label.galaxy-label::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  width: 14px;
+  height: 1px;
+  background: linear-gradient(90deg, rgba(151, 192, 255, 0.2), rgba(203, 225, 255, 0.78));
+  box-shadow: 0 0 8px rgba(104, 158, 255, 0.4);
+}
+.galaxy-label-dot {
+  width: 3px;
+  height: 3px;
+  flex: none;
+  border-radius: 50%;
+  background: #f2f7ff;
+  box-shadow: 0 0 6px rgba(172, 208, 255, 0.95), 0 0 12px rgba(95, 145, 255, 0.52);
+}
+.galaxy-label-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .hover-tip {
@@ -323,6 +352,16 @@ html, body, #root {
   border: 1px solid rgba(139, 148, 158, 0.18);
   border-radius: 8px;
   cursor: help;
+}
+.coverage.fresh {
+  color: #78e6b0;
+  border-color: rgba(76, 220, 146, 0.26);
+  background: rgba(38, 170, 105, 0.09);
+}
+.coverage.stale {
+  color: #e8bd78;
+  border-color: rgba(225, 164, 70, 0.25);
+  background: rgba(184, 118, 32, 0.08);
 }
 
 /* ---------- topbar premium + command palette + fil d'Ariane ---------- */
@@ -506,6 +545,12 @@ html, body, #root {
 .repo-panel .panel-title { min-width: 0; flex: 1; display: block; line-height: 1.35; overflow-wrap: anywhere; }
 .repo-panel .panel-sub { display: block; color: var(--dim); font-size: 11px; font-weight: 400; margin-top: 5px; }
 .repo-panel .galaxy-dot { width: 10px; height: 10px; flex: none; border-radius: 50%; margin-top: 5px; }
+.galaxy-intro {
+  margin: 14px 0 12px;
+  color: rgba(218, 229, 248, 0.82);
+  font-size: 13px;
+  line-height: 1.55;
+}
 .repo-panel .icon-btn { flex: none; background: transparent; color: var(--dim); border: 0; cursor: pointer; padding: 0 4px; }
 .repo-panel .primary-btn { display: block; width: 100%; padding: 9px 10px; color: var(--text); background: rgba(110,168,255,.13); border: 1px solid var(--border); border-radius: 8px; cursor: pointer; }
 .repo-panel .primary-btn:disabled { opacity: .45; cursor: default; }

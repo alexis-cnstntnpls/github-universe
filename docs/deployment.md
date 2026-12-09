@@ -28,19 +28,31 @@ GU_STATIC_DIR=$PWD/apps/web/dist cargo run --release -p gu-api --bin gu-api-serv
 # http://127.0.0.1:8080
 ```
 
-## Ingestion continue (cron)
+## Données vivantes (synchronisation continue)
 
-```cron
-# toutes les heures : nouveaux événements GH Archive + rescoring
-0 * * * * cd /home/alexis/github-universe && DATABASE_URL=... cargo run --release -p gu-github-ingest --bin gu-ingest -- gharchive --from $(date -d '2 hours ago' +%F) --to $(date +%F) >> /var/log/gu-ingest.log 2>&1
-# tous les jours : ré-enrichissement + layout
-30 3 * * * cd /home/alexis/github-universe && DATABASE_URL=... cargo run --release -p gu-github-ingest --bin gu-ingest -- enrich --target 3000 --max-search 60 --readme 200 >> /var/log/gu-ingest.log 2>&1 && DATABASE_URL=... cargo run --release -p gu-github-ingest --bin gu-ingest -- layout >> /var/log/gu-ingest.log 2>&1
+`gu-ingest sync` exécute un cycle idempotent : heures GH Archive manquantes sur
+une fenêtre glissante → scores 24 h / 7 j / 30 j → enrichissement REST borné →
+layout **uniquement** si de nouveaux repos doivent apparaître. `--every 3600`
+le fait tourner en démon ; un cycle en échec (réseau, quota) n'arrête pas la boucle.
+
+```bash
+mkdir -p ~/.config/github-universe && cp deploy/env.example ~/.config/github-universe/env
+chmod 600 ~/.config/github-universe/env   # puis renseigner GITHUB_TOKEN
+cargo build --release -p gu-api -p gu-github-ingest
+cp deploy/systemd/*.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now gu-api gu-sync
+journalctl --user -u gu-sync -f      # suivi
 ```
+
+Fraîcheur réelle : GH Archive publie chaque heure avec ~1 h de délai ; la fiche
+d'un repo ouvert est rafraîchie en direct via l'API REST (cache 15 min, quota
+respecté : quand il est épuisé, le dernier snapshot est servi marqué « non frais »).
 
 ## Production
 
 - Un seul binaire `gu-api-server` sert l'API et le frontend buildé (SPA).
-- Variables d'environnement : `DATABASE_URL`, `GITHUB_TOKEN` (ingest uniquement),
+- Variables d'environnement : `DATABASE_URL`, `GITHUB_TOKEN` (ingestion + rafraîchissement live des fiches),
   `GU_STATIC_DIR` (défaut `apps/web/dist`), `GU_ADDR` (défaut `127.0.0.1:8080`).
 - PostgreSQL 16+ avec extension `pg_trgm` (créée par la migration 001).
 - HTTPS via reverse proxy (Caddy/nginx) ; WebGPU requiert un **contexte sécurisé**

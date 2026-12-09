@@ -1,0 +1,9 @@
+# Certificat HTTPS Let's Encrypt automatique pour {$API_DOMAIN}.
+{$API_DOMAIN} {
+	handle /api/* {
+		reverse_proxy api:8080
+	}
+	handle {
+		respond "GitHub Universe API" 404
+	}
+}

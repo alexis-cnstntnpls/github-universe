@@ -22,7 +22,7 @@
 | `gu-spatial` | Octree en coordonnées `f64` (half-extent 2 000 000, profondeur max 21), codes de nœud/Morton, frustum, rayon de picking |
 | `gu-camera` | Deux modes (Atlas orbitaire / Vol libre 6-DOF), transitions de vol animées, picking ray, coordonnées globales `f64` + positions relatives caméra en `f32` côté GPU |
 | `gu-universe` | Pipeline data : tokenisation, TF-IDF creux, cosinus, graphe kNN, propagation de labels, k-means++, layout 3D déterministe : disques galactiques inclinés, bras spiraux LOGARITHMIQUES portés par les amas sémantiques (k-means), rayon = popularité réelle (bulbe = gros projets), épaisseur fine + bulbe central
-| `gu-renderer` | Pipelines `wgpu` : fond stellaire procédural, étoiles instanciées (cœur + halo), agrégats, liens, post-traitement (bright pass, bloom 4 niveaux, composite ACES). Instancing GPU, culling par tuile, LOD hiérarchique, readback |
+| `gu-renderer` | Pipelines `wgpu` : fond stellaire procédural, étoiles instanciées (cœur + halo), agrégats, liens, post-traitement (bright pass, bloom 2 niveaux, composite ACES). Instancing GPU, culling par tuile, LOD hiérarchique, readback |
 | `gu-engine` | Orchestration : boucle de frame, ingestion de tuiles (slots GPU limités, LRU), streaming par caméra, picking, qualité adaptative, statistiques de frame, tests headless lavapipe |
 | `gu-wasm-app` | `UniverseApp` exposé à JS : `createApp`, `frameManual`, `ingestRegion`, `ingestMeta`, `flyToRepo`, `pick`, `labels`, `stats`, `readPixelsAsync`, callbacks `window.guCallbacks` |
 | `gu-github-ingest` | CLI `gu-ingest` : `gharchive` (événements horaires), `enrich` (API REST), `layout` (scoring, communautés, clusters, positions, octree, relations) |
@@ -49,7 +49,7 @@
 
 ## Décisions et compromis
 
-- **Post-traitement en Rgba16Float** avec bloom 4 niveaux + composite ACES. Les sorties
+- **Post-traitement en Rgba16Float** avec bloom 2 niveaux + composite ACES. Les sorties
   des fragments sont clampées et le composite assainit les NaN (protection contre les
   dépassements float16 en HDR).
 - **Pas de `query!` sqlx** (macros) : requêtes runtime uniquement → compilation sans base

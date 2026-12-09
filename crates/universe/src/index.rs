@@ -6,8 +6,8 @@
 //!
 //! **Sémantique : un voisin partage nécessairement au moins un token** (sim
 //! > 0). L'ancien balayage à `min_sim = 0` remplissait le graphe de voisins
-//! sans aucun lien : en production les seuils sont > 0 (0.08 layout,
-//! 0.10 relations), le comportement est donc inchangé là où c'est utile.
+//! > sans aucun lien : en production les seuils sont > 0 (0.08 layout,
+//! > 0.10 relations), le comportement est donc inchangé là où c'est utile.
 //!
 //! **Déterminisme** : les tokens de chaque requête sont parcourus par id
 //! croissant et chaque posting list par document croissant — l'accumulation
@@ -64,14 +64,18 @@ impl SparseIndex {
             docs.push(entries);
             norms.push(n2.sqrt());
         }
-        postings.resize(max_token as usize, Vec::new());
+        postings.resize(max_token, Vec::new());
         // deuxième passage doc croissant : postings en ordre de document
         for (i, entries) in docs.iter().enumerate() {
             for &(k, w) in entries {
                 postings[k as usize].push((i as u32, w));
             }
         }
-        SparseIndex { docs, postings, norms }
+        SparseIndex {
+            docs,
+            postings,
+            norms,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -100,10 +104,9 @@ impl SparseIndex {
         // scratch (accumulateur + candidats touchés). Lots assez grands pour
         // amortir l'allocation, assez petits pour nourrir tous les threads.
         let threads = rayon::current_num_threads().max(1);
-        let batch = ((n + threads - 1) / threads).max(64);
+        let batch = n.div_ceil(threads).max(64);
         let ids: Vec<u32> = (0..n as u32).collect();
-        let chunks: Vec<Vec<Vec<(u32, f32)>>> = ids
-            [..]
+        let chunks: Vec<Vec<Vec<(u32, f32)>>> = ids[..]
             .chunks(batch)
             .collect::<Vec<_>>()
             .into_par_iter()
@@ -270,14 +273,18 @@ mod tests {
             let b = knn_bruteforce(&v, k, min_sim);
             for (i, (ra, rb)) in a.iter().zip(&b).enumerate() {
                 assert_eq!(
-                    ra.len(), rb.len(),
+                    ra.len(),
+                    rb.len(),
                     "k={k} ms={min_sim} doc {i}: {} vs {} voisins",
                     ra.len(),
                     rb.len()
                 );
                 for ((ja, sa), (jb, sb)) in ra.iter().zip(rb) {
                     assert_eq!(ja, jb, "k={k} ms={min_sim} doc {i}: voisin différent");
-                    assert!((sa - sb).abs() < 1e-5, "k={k} ms={min_sim} doc {i}: sim {sa} vs {sb}");
+                    assert!(
+                        (sa - sb).abs() < 1e-5,
+                        "k={k} ms={min_sim} doc {i}: sim {sa} vs {sb}"
+                    );
                 }
             }
         }
@@ -297,7 +304,10 @@ mod tests {
         let v = corpus(50);
         let a = SparseIndex::build(&v).knn_graph(8, 0.1);
         let b = SparseIndex::build(&v).knn_graph(8, 0.1);
-        assert_eq!(a, b, "le graphe doit être bit-à-bit identique entre deux runs");
+        assert_eq!(
+            a, b,
+            "le graphe doit être bit-à-bit identique entre deux runs"
+        );
     }
 
     #[test]
@@ -312,7 +322,12 @@ mod tests {
         assert!(g.iter().all(|n| n.is_empty()));
         // k = 0 : graphe vide
         let v = corpus(10);
-        assert!(SparseIndex::build(&v).knn_graph(0, 0.1).iter().all(|n| n.is_empty()));
+        assert!(
+            SparseIndex::build(&v)
+                .knn_graph(0, 0.1)
+                .iter()
+                .all(|n| n.is_empty())
+        );
     }
 
     #[test]
